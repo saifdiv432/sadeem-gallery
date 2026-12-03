@@ -5,6 +5,7 @@ Media scanning, EXIF extraction, RAW/HEIC/AVIF decoding, thumbnail caching,
 and desktop wallpaper integration for Sadeem Gallery.
 """
 
+import contextlib
 import datetime
 import hashlib
 import io
@@ -14,6 +15,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import uuid
 
 from gi.repository import GLib
 from PIL import ExifTags, Image, ImageOps
@@ -67,6 +70,34 @@ def _magick_bin():
     return shutil.which("magick") or shutil.which("convert")
 
 
+@contextlib.contextmanager
+def _magick_input_spec(path):
+    """Yield a safe '<path>[0]' input specifier for ImageMagick, avoiding '[' / ']' ambiguity."""
+    if ("[" in path or "]" in path) and os.path.exists(path):
+        ext = os.path.splitext(path)[1]
+        with tempfile.TemporaryDirectory(prefix="sadeem-im-") as tmpdir:
+            link_path = os.path.join(tmpdir, f"input{ext}")
+            os.symlink(os.path.abspath(path), link_path)
+            yield f"{link_path}[0]"
+            return
+    safe_path = path.replace("[", r"\[").replace("]", r"\]") if ("[" in path or "]" in path) else path
+    yield f"{safe_path}[0]"
+
+
+def _magick_identify_cmd(mbin, fmt_str, input_spec):
+    """Build an identify command compatible with both ImageMagick 7 (`magick identify`) and IM6 (`identify`)."""
+    if mbin and os.path.basename(mbin) == "magick":
+        return [mbin, "identify", "-format", fmt_str, input_spec]
+    identify_bin = shutil.which("identify")
+    if not identify_bin and mbin:
+        cand = os.path.join(os.path.dirname(mbin), "identify")
+        if os.path.isfile(cand):
+            identify_bin = cand
+    if not identify_bin:
+        return None
+    return [identify_bin, "-format", fmt_str, input_spec]
+
+
 def load_meta_cache():
     if os.path.isfile(META_CACHE_FILE):
         try:
@@ -81,13 +112,21 @@ def load_meta_cache():
 
 def save_meta_cache(cache_data):
     ensure_dirs()
+    tmp = None
     try:
-        tmp = f"{META_CACHE_FILE}.tmp.{os.getpid()}"
+        tmp = f"{META_CACHE_FILE}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cache_data, f, ensure_ascii=False)
         os.replace(tmp, META_CACHE_FILE)
+        tmp = None
     except Exception:
         pass
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def get_default_pictures_dir():
@@ -208,8 +247,11 @@ def _probe_raw_dimensions(path):
     if not mbin:
         return 0, 0
     try:
-        cmd = [mbin, "identify", "-format", "%w %h", f"{path}[0]"] if os.path.basename(mbin) == "magick" else [mbin, "-format", "%w %h", f"{path}[0]"]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
+        with _magick_input_spec(path) as input_spec:
+            cmd = _magick_identify_cmd(mbin, "%w %h", input_spec)
+            if not cmd:
+                return 0, 0
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
         if res.returncode == 0 and res.stdout:
             parts = res.stdout.strip().split()
             if len(parts) >= 2:
@@ -640,11 +682,12 @@ def _magick_decode_to_pil(path, max_dim=None):
     tmp_fd, tmp_out = tempfile.mkstemp(prefix="sadeem-gal-", suffix=".png")
     os.close(tmp_fd)
     try:
-        cmd = [mbin, f"{path}[0]", "-auto-orient"]
-        if max_dim:
-            cmd += ["-thumbnail", f"{max_dim}x{max_dim}>"]
-        cmd.append(tmp_out)
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=False)
+        with _magick_input_spec(path) as input_spec:
+            cmd = [mbin, input_spec, "-auto-orient"]
+            if max_dim:
+                cmd += ["-thumbnail", f"{max_dim}x{max_dim}>"]
+            cmd.append(tmp_out)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=False)
         if res.returncode != 0 or not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
             err = (res.stderr or res.stdout or "magick failed").strip()
             raise RuntimeError(err)
@@ -727,14 +770,23 @@ def get_or_create_thumbnail(item):
         except Exception:
             return None
 
+    tmp_path = None
     try:
+        ensure_dirs()
         fitted = ImageOps.fit(thumb_img, (THUMB_SIZE, THUMB_SIZE), method=Image.Resampling.LANCZOS)
-        tmp_path = f"{cache_path}.{os.getpid()}.tmp"
+        tmp_path = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         fitted.save(tmp_path, format="JPEG", quality=86, optimize=True)
         os.replace(tmp_path, cache_path)
+        tmp_path = None
         return cache_path
     except Exception:
         return None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def load_full_image(path):
@@ -920,9 +972,10 @@ def extract_exif_info(path, pil_image=None):
                     "FNUM=%[exif:FNumber]\nISO=%[exif:ISOSpeedRatings]\n"
                     "EXP=%[exif:ExposureTime]\nFOCAL=%[exif:FocalLength]"
                 )
-                cmd = [mbin, "identify", "-format", fmt_str, f"{path}[0]"] if os.path.basename(mbin) == "magick" else ["identify", "-format", fmt_str, f"{path}[0]"]
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
-                if res.returncode == 0 and res.stdout:
+                with _magick_input_spec(path) as input_spec:
+                    cmd = _magick_identify_cmd(mbin, fmt_str, input_spec)
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False) if cmd else None
+                if res and res.returncode == 0 and res.stdout:
                     kv = {}
                     for line in res.stdout.splitlines():
                         if "=" in line:

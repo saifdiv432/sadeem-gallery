@@ -126,7 +126,21 @@ class TestGalleryArchitectureAndEditor(unittest.TestCase):
         self.assertNotIn("clip1.mp4", names)
         self.assertEqual(os.path.realpath(siblings[idx]["path"]), os.path.realpath(self.img1))
 
-        scanned = media.scan_directories([self.test_dir])
+        with tempfile.TemporaryDirectory(prefix="sadeem_test_cfg_") as tmp_cfg:
+            cfg_dir = os.path.join(tmp_cfg, "config")
+            cache_dir = os.path.join(tmp_cfg, "cache")
+            thumb_dir = os.path.join(cache_dir, "thumbs")
+            with mock.patch.multiple(
+                media,
+                CONFIG_DIR=cfg_dir,
+                SETTINGS_PATH=os.path.join(cfg_dir, "settings.json"),
+                CACHE_DIR=cache_dir,
+                THUMB_CACHE_DIR=thumb_dir,
+                META_CACHE_FILE=os.path.join(cache_dir, "meta.json"),
+            ):
+                scanned = media.scan_directories([self.test_dir])
+                self.assertTrue(os.path.isdir(cfg_dir))
+                self.assertTrue(os.path.isfile(media.META_CACHE_FILE))
         scanned_names = [it["name"] for it in scanned]
         self.assertIn("clip1.mp4", scanned_names)
         vid_items = [it for it in scanned if it["name"] == "clip1.mp4"]
@@ -347,6 +361,235 @@ class TestPackagingAndCrossDesktop(unittest.TestCase):
                 self.assertTrue(os.path.isabs(res))
                 mrun.assert_called_once()
                 self.assertEqual(mrun.call_args[0][0][0], "/usr/bin/plasma-apply-wallpaperimage")
+
+
+class TestWave4GalleryFixes(unittest.TestCase):
+    """Verifies Wave 4 fixes: atomic EXIF save, SVG/GIF/HEIC/AVIF guard, video thumb seek, .tmp uniqueness, IM6/brackets, undo & strokes."""
+
+    def test_atomic_save_preserves_exif_and_cleans_tmp_on_failure(self):
+        with tempfile.TemporaryDirectory(prefix="sadeem_w4_save_") as d:
+            img = Image.new("RGBA", (32, 24), (20, 120, 220, 255))
+            ex = Image.Exif()
+            ex[271] = "SadeemCam"
+            ex[272] = "S5"
+            img.info["exif"] = ex.tobytes()
+
+            for ext in (".jpg", ".webp", ".tiff"):
+                dest = os.path.join(d, f"photo{ext}")
+                saved = editor.save_pil_image(img, dest)
+                self.assertEqual(saved, dest)
+                with Image.open(dest) as reopened:
+                    rex = reopened.getexif()
+                    self.assertEqual(rex.get(271), "SadeemCam")
+                    self.assertEqual(rex.get(272), "S5")
+
+            # Failure during write must preserve existing original and leave no .tmp files
+            orig_png = os.path.join(d, "orig.png")
+            with open(orig_png, "wb") as f:
+                f.write(b"ORIGINAL_BYTES")
+            with mock.patch("PIL.Image.Image.save", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    editor.save_pil_image(img, orig_png)
+            with open(orig_png, "rb") as f:
+                self.assertEqual(f.read(), b"ORIGINAL_BYTES")
+            leftover = [fn for fn in os.listdir(d) if ".sadeem-save-" in fn]
+            self.assertEqual(leftover, [])
+
+    def test_prevent_overwriting_svg_animated_gif_heic_avif(self):
+        with tempfile.TemporaryDirectory(prefix="sadeem_w4_fmt_") as d:
+            edited = Image.new("RGBA", (24, 24), (255, 0, 128, 255))
+
+            svg_path = os.path.join(d, "icon.svg")
+            with open(svg_path, "w", encoding="utf-8") as f:
+                f.write("<svg><rect width='10' height='10'/></svg>")
+
+            gif_path = os.path.join(d, "anim.gif")
+            f1 = Image.new("RGB", (16, 16), (255, 0, 0))
+            f2 = Image.new("RGB", (16, 16), (0, 0, 255))
+            f1.save(gif_path, save_all=True, append_images=[f2], duration=80, loop=0)
+            with open(gif_path, "rb") as f:
+                orig_gif_bytes = f.read()
+
+            heic_path = os.path.join(d, "pic.heic")
+            avif_path = os.path.join(d, "pic.avif")
+            for p in (heic_path, avif_path):
+                with open(p, "wb") as f:
+                    f.write(b"FAKE_CONTAINER")
+
+            for orig_path, expected_orig in (
+                (svg_path, b"<svg><rect width='10' height='10'/></svg>"),
+                (gif_path, orig_gif_bytes),
+                (heic_path, b"FAKE_CONTAINER"),
+                (avif_path, b"FAKE_CONTAINER"),
+            ):
+                saved = editor.save_pil_image(edited, orig_path)
+                self.assertTrue(saved.endswith(".png"))
+                self.assertNotEqual(saved, orig_path)
+                self.assertTrue(os.path.isfile(saved))
+                with Image.open(saved) as check_png:
+                    self.assertEqual(check_png.format, "PNG")
+                with open(orig_path, "rb") as f:
+                    self.assertEqual(f.read(), expected_orig)
+
+    def test_video_thumbnail_fallback_seek_index_and_atomic_replace(self):
+        with tempfile.TemporaryDirectory(prefix="sadeem_w4_vthumb_") as d:
+            vid = os.path.join(d, "short.mp4")
+            out_thumb = os.path.join(d, "thumb.jpg")
+            with open(vid, "wb") as f:
+                f.write(b"00")
+
+            seen_cmds = []
+
+            def fake_run(cmd, **_kwargs):
+                seen_cmds.append(list(cmd))
+                if len(seen_cmds) == 1:
+                    return mock.Mock(returncode=1, stdout="", stderr="seek past eof")
+                # Second call must keep "-ss" intact and update the seek value next to it
+                with open(cmd[-1], "wb") as tf:
+                    tf.write(b"\xff\xd8\xff\xe0JPEGDATA")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(video_utils, "_FFMPEG_BIN", "/usr/bin/ffmpeg"), \
+                 mock.patch.object(video_utils.subprocess, "run", side_effect=fake_run):
+                ok = video_utils.generate_video_thumbnail(vid, out_thumb, duration=5.0)
+
+            self.assertTrue(ok)
+            self.assertEqual(len(seen_cmds), 2)
+            ss_idx = seen_cmds[1].index("-ss")
+            self.assertEqual(seen_cmds[1][ss_idx], "-ss")
+            self.assertEqual(seen_cmds[1][ss_idx + 1], "00:00:00.000")
+            self.assertNotEqual(seen_cmds[1][-1], out_thumb)
+            self.assertTrue(os.path.isfile(out_thumb))
+            leftover = [fn for fn in os.listdir(d) if ".sadeem-vthumb-" in fn]
+            self.assertEqual(leftover, [])
+
+    def test_media_tmp_files_are_unique_across_threads(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory(prefix="sadeem_w4_tmp_") as d:
+            cfg_dir = os.path.join(d, "cfg")
+            cache_dir = os.path.join(d, "cache")
+            thumb_dir = os.path.join(cache_dir, "thumbs")
+            img_paths = []
+            for i in range(4):
+                p = os.path.join(d, f"src_{i}.png")
+                Image.new("RGB", (64, 64), (i * 50, 100, 150)).save(p)
+                img_paths.append(p)
+
+            replaced_srcs = []
+            real_replace = os.replace
+
+            def spy_replace(src, dst):
+                replaced_srcs.append(src)
+                return real_replace(src, dst)
+
+            with mock.patch.multiple(
+                media,
+                CONFIG_DIR=cfg_dir,
+                SETTINGS_PATH=os.path.join(cfg_dir, "settings.json"),
+                CACHE_DIR=cache_dir,
+                THUMB_CACHE_DIR=thumb_dir,
+                META_CACHE_FILE=os.path.join(cache_dir, "meta.json"),
+            ), mock.patch("media.os.replace", side_effect=spy_replace):
+                items = [{"path": p, "mtime": 1.0, "size": 100, "ext": ".png"} for p in img_paths]
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    list(pool.map(media.get_or_create_thumbnail, items))
+                    list(pool.map(lambda i: media.save_meta_cache({"i": i}), range(4)))
+
+            # All temporary source filenames must be strictly unique
+            self.assertEqual(len(replaced_srcs), len(set(replaced_srcs)))
+            self.assertEqual([fn for fn in os.listdir(thumb_dir) if ".tmp" in fn], [])
+            self.assertEqual([fn for fn in os.listdir(cache_dir) if ".tmp" in fn], [])
+
+    def test_imagemagick_brackets_and_im6_identify(self):
+        with tempfile.TemporaryDirectory(prefix="sadeem_w4_im_") as d:
+            bracket_file = os.path.join(d, "shot[1].cr2")
+            with open(bracket_file, "wb") as f:
+                f.write(b"RAW")
+
+            seen_cmds = []
+
+            def fake_run(cmd, **_kwargs):
+                seen_cmds.append(list(cmd))
+                # Inside _magick_input_spec, symlink exists without brackets during subprocess.run
+                self.assertNotIn("shot[1]", cmd[-1])
+                self.assertTrue(cmd[-1].endswith("[0]"))
+                return mock.Mock(returncode=0, stdout="4000 3000", stderr="")
+
+            with mock.patch.object(media, "_magick_bin", return_value="/usr/bin/convert"), \
+                 mock.patch.object(media.shutil, "which", side_effect=lambda n: "/usr/bin/identify" if n == "identify" else None), \
+                 mock.patch.object(media.subprocess, "run", side_effect=fake_run):
+                w, h = media._probe_raw_dimensions(bracket_file)
+
+            self.assertEqual((w, h), (4000, 3000))
+            self.assertEqual(os.path.basename(seen_cmds[0][0]), "identify")
+            self.assertIn("-format", seen_cmds[0])
+
+    def test_slider_undo_escape_strokes_not_distorted_and_close_cleanup(self):
+        with tempfile.TemporaryDirectory(prefix="sadeem_w4_ui_") as d:
+            img_path = os.path.join(d, "sample.png")
+            Image.new("RGBA", (80, 60), (40, 80, 120, 255)).save(img_path)
+
+            app = gallery_app.SadeemGalleryApp()
+            app.set_application_id("org.sadeem.Gallery.TestWave4UI")
+            app.set_flags(Gio.ApplicationFlags.NON_UNIQUE | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+            app.register(None)
+            win = gallery_app.SadeemGalleryWindow(app)
+            try:
+                win.current_path = img_path
+                win.base_image = Image.open(img_path).convert("RGBA")
+                win._set_edit_mode(True)
+
+                # Slider adjustment + straighten angle record history & trigger Escape prompt
+                win.adj_scales["brightness"].set_value(1.5)
+                self.assertTrue(win.history.can_undo())
+                win.scale_straighten.set_value(8.0)
+                self.assertTrue(win._has_edits())
+
+                with mock.patch.object(win, "_present_alert") as mock_alert:
+                    win._handle_escape_in_editor()
+                    mock_alert.assert_called_once()
+
+                win._do_undo()
+                self.assertAlmostEqual(win.straighten_angle, 0.0, places=2)
+                win._do_undo()
+                self.assertAlmostEqual(win.adjustments["brightness"], 1.0, places=2)
+
+                # Draw a pure red stroke and apply B&W filter + rotate 90 + crop:
+                # strokes must remain vector and keep red color after filter!
+                win.adjustments["filter"] = "bw"
+                win._on_canvas_stroke_finished({
+                    "tool": "rect",
+                    "color": "#ff0000",
+                    "width": 6.0,
+                    "x1": 10.0,
+                    "y1": 10.0,
+                    "x2": 50.0,
+                    "y2": 40.0,
+                })
+                win._apply_rotate_90(True)
+                self.assertEqual(len(win.strokes), 1)
+                final_img = win._build_final_edited_image()
+                # Check that there are still vivid red pixels (not turned grayscale!)
+                pxs = list(getattr(final_img, "get_flattened_data", final_img.getdata)())
+                has_vivid_red = any(r > 200 and g < 60 and b < 60 for r, g, b, _a in pxs)
+                self.assertTrue(has_vivid_red, "Vector stroke color was distorted by B&W filter")
+
+                # Ctrl+C copies the edited image
+                with mock.patch.object(editor, "copy_pil_to_clipboard") as mock_clip:
+                    win._copy_current_to_clipboard()
+                    mock_clip.assert_called_once()
+                    copied_img = mock_clip.call_args[0][0]
+                    self.assertEqual(copied_img.size, final_img.size)
+
+                # _on_close_request cancels _adj_debounce_id and sets _destroyed = True
+                win._schedule_debounced_preview()
+                self.assertIsNotNone(win._adj_debounce_id)
+                win._on_close_request()
+                self.assertTrue(win._destroyed)
+                self.assertIsNone(win._adj_debounce_id)
+            finally:
+                win.destroy()
 
 
 if __name__ == "__main__":

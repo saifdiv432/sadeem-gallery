@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi"}
 
@@ -146,32 +147,54 @@ def generate_video_thumbnail(video_path, output_path, duration=None):
         except (ValueError, TypeError):
             pass
 
-    cmd = [
-        _FFMPEG_BIN,
-        "-y",
-        "-ss", seek_time,
-        "-i", video_path,
-        "-vframes", "1",
-        "-vf", "scale=360:-1:flags=lanczos",
-        "-q:v", "3",
-        output_path,
-    ]
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(out_dir, exist_ok=True)
+    out_ext = os.path.splitext(output_path)[1] or ".jpg"
 
+    tmp_path = None
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=5.0, check=False)
-        if proc.returncode == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
-            return True
-    except Exception:
-        pass
+        with tempfile.NamedTemporaryFile(
+            dir=out_dir, prefix=".sadeem-vthumb-", suffix=out_ext, delete=False
+        ) as tf:
+            tmp_path = tf.name
 
-    # Fallback to seeking at 0.0s if 1.0s failed (e.g. video shorter than 1s)
-    if seek_time != "00:00:00.000":
+        cmd = [
+            _FFMPEG_BIN,
+            "-y",
+            "-ss", seek_time,
+            "-i", video_path,
+            "-vframes", "1",
+            "-vf", "scale=360:-1:flags=lanczos",
+            "-q:v", "3",
+            tmp_path,
+        ]
+
         try:
-            cmd[2] = "00:00:00.000"
-            proc = subprocess.run(cmd, capture_output=True, timeout=4.0, check=False)
-            if proc.returncode == 0 and os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
+            proc = subprocess.run(cmd, capture_output=True, timeout=5.0, check=False)
+            if proc.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
+                os.replace(tmp_path, output_path)
+                tmp_path = None
                 return True
         except Exception:
             pass
+
+        # Fallback to seeking at 0.0s if 1.0s failed (e.g. video shorter than 1s)
+        if seek_time != "00:00:00.000":
+            try:
+                seek_idx = cmd.index("-ss") + 1
+                cmd[seek_idx] = "00:00:00.000"
+                proc = subprocess.run(cmd, capture_output=True, timeout=4.0, check=False)
+                if proc.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
+                    os.replace(tmp_path, output_path)
+                    tmp_path = None
+                    return True
+            except Exception:
+                pass
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     return False

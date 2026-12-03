@@ -10,6 +10,8 @@ import copy
 import io
 import math
 import os
+import stat
+import tempfile
 
 import cairo
 import gi
@@ -137,6 +139,9 @@ def apply_adjustments_and_filter(pil_img, adj):
 
     out = rgb.convert("RGBA")
     out.putalpha(alpha)
+    exif_bytes = pil_img.info.get("exif")
+    if exif_bytes:
+        out.info["exif"] = exif_bytes
     return out
 
 
@@ -152,13 +157,8 @@ def flip_image(pil_img, horizontal=True):
     return pil_img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
 
 
-def straighten_image(pil_img, angle_deg):
-    """Rotate by fine angle (-45..+45 deg) with bicubic interpolation and clean inner crop."""
-    if abs(angle_deg) < 0.05:
-        return pil_img.copy()
-    w, h = pil_img.size
-    rotated = pil_img.rotate(-angle_deg, resample=Image.Resampling.BICUBIC, expand=True)
-    # Compute largest axis-aligned rectangle inside rotated image so there are no black corners
+def _straighten_geometry(w, h, angle_deg):
+    """Compute inner clean crop box (wr, hr, left, top) inside rotated bounds."""
     rad = math.radians(abs(angle_deg))
     sin_a = abs(math.sin(rad))
     cos_a = abs(math.cos(rad))
@@ -170,12 +170,106 @@ def straighten_image(pil_img, angle_deg):
         cos_2a = cos_a * cos_a - sin_a * sin_a
         wr = (w * cos_a - h * sin_a) / cos_2a
         hr = (h * cos_a - w * sin_a) / cos_2a
+    return wr, hr
+
+
+def straighten_image(pil_img, angle_deg):
+    """Rotate by fine angle (-45..+45 deg) with bicubic interpolation and clean inner crop."""
+    if abs(angle_deg) < 0.05:
+        return pil_img.copy()
+    w, h = pil_img.size
+    rotated = pil_img.rotate(-angle_deg, resample=Image.Resampling.BICUBIC, expand=True)
+    # Compute largest axis-aligned rectangle inside rotated image so there are no black corners
+    wr, hr = _straighten_geometry(w, h, angle_deg)
     wr = max(16, min(int(round(wr)), rotated.width))
     hr = max(16, min(int(round(hr)), rotated.height))
     cx, cy = rotated.width / 2.0, rotated.height / 2.0
     left = max(0, int(round(cx - wr / 2.0)))
     top = max(0, int(round(cy - hr / 2.0)))
     return rotated.crop((left, top, min(rotated.width, left + wr), min(rotated.height, top + hr)))
+
+
+def _map_strokes(strokes, point_fn, width_scale=1.0):
+    """Return a deep-copied list of strokes with all image coordinates transformed by point_fn."""
+    out = []
+    for st in strokes:
+        ns = copy.deepcopy(st)
+        if "points" in ns:
+            ns["points"] = [list(point_fn(p[0], p[1])) for p in ns["points"]]
+        if "x1" in ns and "y1" in ns:
+            ns["x1"], ns["y1"] = point_fn(ns["x1"], ns["y1"])
+        if "x2" in ns and "y2" in ns:
+            ns["x2"], ns["y2"] = point_fn(ns["x2"], ns["y2"])
+        if width_scale != 1.0:
+            if "width" in ns:
+                ns["width"] = max(1.0, float(ns["width"]) * width_scale)
+            if "font_size" in ns and ns["font_size"] is not None:
+                ns["font_size"] = max(8, int(round(float(ns["font_size"]) * width_scale)))
+        out.append(ns)
+    return out
+
+
+def transform_strokes_rotate_90(strokes, img_w, img_h, clockwise=True):
+    if not strokes:
+        return []
+    if clockwise:
+        return _map_strokes(strokes, lambda x, y: (img_h - y, x))
+    return _map_strokes(strokes, lambda x, y: (y, img_w - x))
+
+
+def transform_strokes_flip(strokes, img_w, img_h, horizontal=True):
+    if not strokes:
+        return []
+    if horizontal:
+        return _map_strokes(strokes, lambda x, y: (img_w - x, y))
+    return _map_strokes(strokes, lambda x, y: (x, img_h - y))
+
+
+def transform_strokes_crop(strokes, rect, img_w, img_h):
+    if not strokes:
+        return []
+    x0 = max(0, min(img_w - 1, int(round(rect[0]))))
+    y0 = max(0, min(img_h - 1, int(round(rect[1]))))
+    return _map_strokes(strokes, lambda x, y: (x - x0, y - y0))
+
+
+def transform_strokes_resize(strokes, old_w, old_h, new_w, new_h):
+    if not strokes:
+        return []
+    sx = float(new_w) / max(1, old_w)
+    sy = float(new_h) / max(1, old_h)
+    return _map_strokes(strokes, lambda x, y: (x * sx, y * sy), width_scale=(sx + sy) / 2.0)
+
+
+def transform_strokes_straighten(strokes, old_w, old_h, angle_deg, new_w=None, new_h=None):
+    if not strokes or abs(angle_deg) < 0.05:
+        return copy.deepcopy(strokes)
+    rad = math.radians(angle_deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    # PIL rotate(expand=True) bounding box dimensions
+    abs_cos = abs(cos_a)
+    abs_sin = abs(sin_a)
+    rot_w = int(math.ceil(old_w * abs_cos + old_h * abs_sin))
+    rot_h = int(math.ceil(old_w * abs_sin + old_h * abs_cos))
+    wr, hr = _straighten_geometry(old_w, old_h, angle_deg)
+    wr = max(16, min(int(round(wr)), rot_w))
+    hr = max(16, min(int(round(hr)), rot_h))
+    if new_w is not None and new_h is not None:
+        # Use exact cropped output size when available to match center offset
+        wr, hr = new_w, new_h
+    left = max(0, int(round(rot_w / 2.0 - wr / 2.0)))
+    top = max(0, int(round(rot_h / 2.0 - hr / 2.0)))
+    cx0, cy0 = old_w / 2.0, old_h / 2.0
+    cx1, cy1 = rot_w / 2.0, rot_h / 2.0
+
+    def _pt(x, y):
+        dx, dy = x - cx0, y - cy0
+        rx = dx * cos_a - dy * sin_a + cx1 - left
+        ry = dx * sin_a + dy * cos_a + cy1 - top
+        return (rx, ry)
+
+    return _map_strokes(strokes, _pt)
 
 
 def crop_image(pil_img, rect):
@@ -368,6 +462,7 @@ def composite_full_image(base_img, adjustments, strokes, straighten_angle=0.0):
     """Render full-resolution edited PIL RGBA image combining adjustments, blur, Cairo markup, and rotation."""
     if base_img is None:
         return None
+    exif_bytes = base_img.info.get("exif")
     img = apply_adjustments_and_filter(base_img, adjustments)
 
     # Apply blur/pixelate regions directly onto pixels first
@@ -389,6 +484,8 @@ def composite_full_image(base_img, adjustments, strokes, straighten_angle=0.0):
     if abs(straighten_angle) >= 0.05:
         img = straighten_image(img, straighten_angle)
 
+    if exif_bytes and img is not None:
+        img.info["exif"] = exif_bytes
     return img
 
 
@@ -404,13 +501,14 @@ class EditorHistory:
         self._undo.clear()
         self._redo.clear()
 
-    def push(self, base_img, strokes, adjustments):
+    def push(self, base_img, strokes, adjustments, straighten_angle=0.0):
         # Share the immutable base_img reference instead of duplicating full pixel buffers
         # on draw/adjustment steps; destructive ops assign a new PIL.Image instance.
         snap = (
             base_img,
             copy.deepcopy(strokes),
             copy.deepcopy(adjustments),
+            float(straighten_angle),
         )
         self._undo.append(snap)
         if len(self._undo) > self.max_steps:
@@ -423,59 +521,160 @@ class EditorHistory:
     def can_redo(self):
         return len(self._redo) > 0
 
-    def undo(self, cur_img, cur_strokes, cur_adj):
+    def undo(self, cur_img, cur_strokes, cur_adj, cur_straighten=0.0):
         if not self._undo:
             return None
         self._redo.append((
             cur_img,
             copy.deepcopy(cur_strokes),
             copy.deepcopy(cur_adj),
+            float(cur_straighten),
         ))
         return self._undo.pop()
 
-    def redo(self, cur_img, cur_strokes, cur_adj):
+    def redo(self, cur_img, cur_strokes, cur_adj, cur_straighten=0.0):
         if not self._redo:
             return None
         self._undo.append((
             cur_img,
             copy.deepcopy(cur_strokes),
             copy.deepcopy(cur_adj),
+            float(cur_straighten),
         ))
         return self._redo.pop()
 
 
-def save_pil_image(pil_img, dest_path, fmt=None, quality=92):
-    """Save PIL Image in PNG, JPEG, or WebP format safely."""
-    ext = os.path.splitext(dest_path)[1].lower()
-    if not fmt:
-        if ext in (".jpg", ".jpeg"):
-            fmt = "JPEG"
-        elif ext == ".webp":
-            fmt = "WEBP"
-        elif ext == ".bmp":
-            fmt = "BMP"
-        elif ext in (".tif", ".tiff"):
-            fmt = "TIFF"
-        else:
-            fmt = "PNG"
-    fmt = fmt.upper()
-    if fmt == "JPG":
-        fmt = "JPEG"
+DIRECT_SAVE_EXTS = {
+    ".png": "PNG",
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".webp": "WEBP",
+    ".bmp": "BMP",
+    ".tif": "TIFF",
+    ".tiff": "TIFF",
+    ".gif": "GIF",
+}
 
-    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
-    if fmt == "JPEG":
-        bg = Image.new("RGB", pil_img.size, (255, 255, 255))
-        if pil_img.mode == "RGBA":
-            bg.paste(pil_img, mask=pil_img.split()[3])
-        else:
-            bg.paste(pil_img.convert("RGB"))
-        bg.save(dest_path, format="JPEG", quality=quality, optimize=True)
-    elif fmt == "WEBP":
-        pil_img.save(dest_path, format="WEBP", quality=quality, method=4)
-    elif fmt == "PNG":
-        pil_img.save(dest_path, format="PNG", optimize=True)
+NON_DIRECT_SAVE_EXTS = {
+    ".svg", ".heif", ".heic", ".avif", ".jxl", ".ico",
+    ".cr2", ".cr3", ".nef", ".arw", ".dng",
+    ".raf", ".orf", ".rw2", ".raw", ".pef", ".srw",
+}
+
+EXIF_SUPPORTED_FORMATS = {"JPEG", "WEBP", "TIFF"}
+
+
+def _is_animated_image_file(path):
+    """Return True if path is a multi-frame animated GIF/WebP image."""
+    if not path or not os.path.isfile(path):
+        return False
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in (".gif", ".webp"):
+        return False
+    try:
+        with Image.open(path) as im:
+            return bool(getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1)
+    except Exception:
+        return False
+
+
+def can_overwrite_in_place(path, is_animated=False):
+    """Return True only when path can be safely overwritten in its original container format."""
+    if not path:
+        return False
+    ext = os.path.splitext(path)[1].lower()
+    if ext in NON_DIRECT_SAVE_EXTS or ext not in DIRECT_SAVE_EXTS:
+        return False
+    if ext in (".gif", ".webp") and (is_animated or _is_animated_image_file(path)):
+        return False
+    return True
+
+
+def _unique_png_copy_path(orig_path):
+    """Return a non-destructive .png destination path alongside orig_path."""
+    stem, _ = os.path.splitext(orig_path)
+    cand = f"{stem}.png"
+    if not os.path.exists(cand):
+        return cand
+    idx = 1
+    while True:
+        suffix = "_edited" if idx == 1 else f"_edited_{idx}"
+        cand = f"{stem}{suffix}.png"
+        if not os.path.exists(cand):
+            return cand
+        idx += 1
+
+
+def save_pil_image(pil_img, dest_path, fmt=None, quality=92, exif_bytes=None):
+    """Save PIL Image atomically in PNG/JPEG/WebP/TIFF/BMP/GIF, preserving EXIF and preventing format corruption."""
+    target_path = dest_path
+    ext = os.path.splitext(target_path)[1].lower()
+
+    if fmt:
+        fmt = fmt.upper()
+        if fmt == "JPG":
+            fmt = "JPEG"
+        # Never write PNG/raster bytes under an incompatible container extension
+        if ext in NON_DIRECT_SAVE_EXTS or (ext == ".gif" and fmt != "GIF"):
+            target_path = _unique_png_copy_path(target_path)
+            fmt = "PNG"
     else:
-        pil_img.save(dest_path, format=fmt)
+        if not can_overwrite_in_place(target_path):
+            target_path = _unique_png_copy_path(target_path)
+            fmt = "PNG"
+        else:
+            fmt = DIRECT_SAVE_EXTS[ext]
+
+    dest_dir = os.path.dirname(os.path.abspath(target_path))
+    os.makedirs(dest_dir, exist_ok=True)
+
+    raw_exif = exif_bytes if exif_bytes is not None else pil_img.info.get("exif")
+    save_kwargs = {}
+    if raw_exif and fmt in EXIF_SUPPORTED_FORMATS:
+        save_kwargs["exif"] = raw_exif
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dest_dir,
+            prefix=".sadeem-save-",
+            suffix=f".{fmt.lower()}",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+
+        if fmt == "JPEG":
+            bg = Image.new("RGB", pil_img.size, (255, 255, 255))
+            if pil_img.mode == "RGBA":
+                bg.paste(pil_img, mask=pil_img.split()[3])
+            else:
+                bg.paste(pil_img.convert("RGB"))
+            bg.save(tmp_path, format="JPEG", quality=quality, optimize=True, **save_kwargs)
+        elif fmt == "WEBP":
+            pil_img.save(tmp_path, format="WEBP", quality=quality, method=4, **save_kwargs)
+        elif fmt == "PNG":
+            pil_img.save(tmp_path, format="PNG", optimize=True)
+        else:
+            pil_img.save(tmp_path, format=fmt, **save_kwargs)
+
+        try:
+            if os.path.exists(target_path):
+                os.chmod(tmp_path, stat.S_IMODE(os.stat(target_path).st_mode))
+            else:
+                os.chmod(tmp_path, 0o644)
+        except OSError:
+            pass
+
+        os.replace(tmp_path, target_path)
+        tmp_path = None
+        return target_path
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def copy_pil_to_clipboard(pil_img, display=None):

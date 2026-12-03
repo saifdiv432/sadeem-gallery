@@ -399,6 +399,9 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self.history = editor.EditorHistory(max_steps=25)
         self._selected_markup_tool = "none"
         self._adj_debounce_id = None
+        self._slider_undo_timer_id = None
+        self._active_slider_key = None
+        self._destroyed = False
         self._syncing_resize_spins = False
         self._syncing_adj_widgets = False
 
@@ -407,6 +410,19 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self.connect("close-request", self._on_close_request)
 
     def _on_close_request(self, *_args):
+        self._destroyed = True
+        if self._adj_debounce_id is not None:
+            try:
+                GLib.source_remove(self._adj_debounce_id)
+            except Exception:
+                pass
+            self._adj_debounce_id = None
+        if self._slider_undo_timer_id is not None:
+            try:
+                GLib.source_remove(self._slider_undo_timer_id)
+            except Exception:
+                pass
+            self._slider_undo_timer_id = None
         self._stop_slideshow()
         self.canvas.stop_animation()
         self.thumb_pool.shutdown(wait=False, cancel_futures=True)
@@ -420,6 +436,8 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             child = nxt
 
     def _toast(self, msg):
+        if getattr(self, "_destroyed", False):
+            return
         self.toast_overlay.add_toast(Adw.Toast.new(msg))
 
     def _present_alert(self, heading, body, responses, on_response):
@@ -464,6 +482,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
     def _setup_shortcuts(self):
         key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
 
@@ -538,8 +557,16 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
                 return True
         return False
 
+    def _has_edits(self):
+        return (
+            bool(self.history and self.history.can_undo())
+            or bool(self.strokes)
+            or abs(self.straighten_angle) >= 0.05
+            or self.adjustments != editor.default_adjustments()
+        )
+
     def _handle_escape_in_editor(self):
-        has_changes = (self.history and self.history.can_undo()) or bool(self.strokes)
+        has_changes = self._has_edits()
         if has_changes:
             responses = [
                 ("discard", t("btn_discard"), Adw.ResponseAppearance.DESTRUCTIVE),
@@ -548,9 +575,13 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
             def _on_resp(rid):
                 if rid == "discard":
+                    self._reset_slider_undo_session()
                     if self.history:
                         self.history.clear()
                     self.strokes = []
+                    self.adjustments = editor.default_adjustments()
+                    self._set_straighten_value(0.0)
+                    self._sync_adjustment_widgets()
                     if getattr(self, "opened_in_edit_mode", False):
                         self.close()
                     else:
@@ -839,7 +870,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_gallery_scanned(self, gen, items):
-        if gen != self._scan_generation:
+        if getattr(self, "_destroyed", False) or gen != self._scan_generation:
             return False
         self.gallery_spinner.set_spinning(False)
         self.all_gallery_items = items or []
@@ -969,7 +1000,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             thumb_path = media.get_or_create_thumbnail(item)
             if thumb_path and gen == self._scan_generation:
                 def _apply():
-                    if gen == self._scan_generation and pic_widget.get_parent() is not None:
+                    if not getattr(self, "_destroyed", False) and gen == self._scan_generation and pic_widget.get_parent() is not None:
                         pic_widget.set_filename(thumb_path)
                     return False
                 GLib.idle_add(_apply)
@@ -1798,11 +1829,11 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self._set_edit_mode(False)
         self.base_image = None
         self.preview_image = None
+        self._reset_slider_undo_session()
         self.history.clear()
         self.strokes = []
         self.adjustments = editor.default_adjustments()
-        self.straighten_angle = 0.0
-        self.scale_straighten.set_value(0.0)
+        self._set_straighten_value(0.0)
         self._sync_adjustment_widgets()
 
         self._load_generation += 1
@@ -1825,7 +1856,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_image_loaded(self, gen, path, pil_img, anim_frames, exif, err):
-        if gen != self._load_generation:
+        if getattr(self, "_destroyed", False) or gen != self._load_generation:
             return False
         self.viewer_spinner_box.set_visible(False)
         if err or pil_img is None:
@@ -2074,8 +2105,57 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             self.canvas.set_crop_active(False)
             self.canvas.markup_tool = "none"
 
+    def _reset_slider_undo_session(self):
+        self._active_slider_key = None
+        if self._slider_undo_timer_id is not None:
+            try:
+                GLib.source_remove(self._slider_undo_timer_id)
+            except Exception:
+                pass
+            self._slider_undo_timer_id = None
+
+    def _begin_slider_undo(self, slider_key):
+        if self._active_slider_key != slider_key:
+            self.history.push(self.base_image, self.strokes, self.adjustments, self.straighten_angle)
+            self._update_undo_redo_buttons()
+            self._active_slider_key = slider_key
+        if self._slider_undo_timer_id is not None:
+            try:
+                GLib.source_remove(self._slider_undo_timer_id)
+            except Exception:
+                pass
+        self._slider_undo_timer_id = GLib.timeout_add(450, self._expire_slider_undo_session)
+
+    def _expire_slider_undo_session(self):
+        self._slider_undo_timer_id = None
+        self._active_slider_key = None
+        return False
+
+    def _set_straighten_value(self, angle):
+        prev = self._syncing_adj_widgets
+        self._syncing_adj_widgets = True
+        try:
+            self.straighten_angle = float(angle)
+            self.scale_straighten.set_value(self.straighten_angle)
+            self.lbl_straighten_val.set_text(f"{self.straighten_angle:+.1f}°")
+        finally:
+            self._syncing_adj_widgets = prev
+
+    def _bake_pending_straighten(self):
+        if self.base_image is None or abs(self.straighten_angle) < 0.05:
+            return
+        old_w, old_h = self.base_image.size
+        straightened = editor.straighten_image(self.base_image, self.straighten_angle)
+        self.strokes = editor.transform_strokes_straighten(
+            self.strokes, old_w, old_h, self.straighten_angle,
+            new_w=straightened.width, new_h=straightened.height,
+        )
+        self.base_image = straightened
+        self._set_straighten_value(0.0)
+
     def _push_history(self):
-        self.history.push(self.base_image, self.strokes, self.adjustments)
+        self._reset_slider_undo_session()
+        self.history.push(self.base_image, self.strokes, self.adjustments, self.straighten_angle)
         self._update_undo_redo_buttons()
 
     def _update_undo_redo_buttons(self):
@@ -2083,12 +2163,13 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self.btn_redo.set_sensitive(self.history.can_redo())
 
     def _do_undo(self):
-        snap = self.history.undo(self.base_image, self.strokes, self.adjustments)
+        self._reset_slider_undo_session()
+        snap = self.history.undo(self.base_image, self.strokes, self.adjustments, self.straighten_angle)
         if snap is None:
             return
-        self.base_image, self.strokes, self.adjustments = snap
-        self.straighten_angle = 0.0
-        self.scale_straighten.set_value(0.0)
+        self.base_image, self.strokes, self.adjustments = snap[0], snap[1], snap[2]
+        angle = snap[3] if len(snap) > 3 else 0.0
+        self._set_straighten_value(angle)
         self._sync_adjustment_widgets()
         self._sync_resize_spins()
         self.canvas.set_strokes(self.strokes)
@@ -2098,12 +2179,13 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self._update_undo_redo_buttons()
 
     def _do_redo(self):
-        snap = self.history.redo(self.base_image, self.strokes, self.adjustments)
+        self._reset_slider_undo_session()
+        snap = self.history.redo(self.base_image, self.strokes, self.adjustments, self.straighten_angle)
         if snap is None:
             return
-        self.base_image, self.strokes, self.adjustments = snap
-        self.straighten_angle = 0.0
-        self.scale_straighten.set_value(0.0)
+        self.base_image, self.strokes, self.adjustments = snap[0], snap[1], snap[2]
+        angle = snap[3] if len(snap) > 3 else 0.0
+        self._set_straighten_value(angle)
         self._sync_adjustment_widgets()
         self._sync_resize_spins()
         self.canvas.set_strokes(self.strokes)
@@ -2144,13 +2226,10 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             return
         rect = tuple(self.canvas.crop_rect)
         self._push_history()
-        baked = editor.composite_full_image(
-            self.base_image, editor.default_adjustments(), self.strokes, self.straighten_angle
-        )
-        self.base_image = editor.crop_image(baked, rect)
-        self.strokes = []
-        self.straighten_angle = 0.0
-        self.scale_straighten.set_value(0.0)
+        self._bake_pending_straighten()
+        old_w, old_h = self.base_image.size
+        self.base_image = editor.crop_image(self.base_image, rect)
+        self.strokes = editor.transform_strokes_crop(self.strokes, rect, old_w, old_h)
         self._sync_resize_spins()
         self._refresh_editor_preview()
         self.canvas.reset_crop_rect()
@@ -2164,13 +2243,10 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         if self.base_image is None:
             return
         self._push_history()
-        baked = editor.composite_full_image(
-            self.base_image, editor.default_adjustments(), self.strokes, self.straighten_angle
-        )
-        self.base_image = editor.rotate_90(baked, clockwise=clockwise)
-        self.strokes = []
-        self.straighten_angle = 0.0
-        self.scale_straighten.set_value(0.0)
+        self._bake_pending_straighten()
+        old_w, old_h = self.base_image.size
+        self.base_image = editor.rotate_90(self.base_image, clockwise=clockwise)
+        self.strokes = editor.transform_strokes_rotate_90(self.strokes, old_w, old_h, clockwise=clockwise)
         self._sync_resize_spins()
         self._refresh_editor_preview()
         self.canvas.zoom_fit()
@@ -2181,17 +2257,17 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         if self.base_image is None:
             return
         self._push_history()
-        baked = editor.composite_full_image(
-            self.base_image, editor.default_adjustments(), self.strokes, self.straighten_angle
-        )
-        self.base_image = editor.flip_image(baked, horizontal=horizontal)
-        self.strokes = []
-        self.straighten_angle = 0.0
-        self.scale_straighten.set_value(0.0)
+        self._bake_pending_straighten()
+        old_w, old_h = self.base_image.size
+        self.base_image = editor.flip_image(self.base_image, horizontal=horizontal)
+        self.strokes = editor.transform_strokes_flip(self.strokes, old_w, old_h, horizontal=horizontal)
         self._refresh_editor_preview()
 
     def _on_straighten_changed(self, scale):
+        if self._syncing_adj_widgets:
+            return
         val = scale.get_value()
+        self._begin_slider_undo("straighten")
         self.straighten_angle = val
         self.lbl_straighten_val.set_text(f"{val:+.1f}°")
         self._schedule_debounced_preview()
@@ -2200,13 +2276,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         if self.base_image is None or abs(self.straighten_angle) < 0.05:
             return
         self._push_history()
-        baked = editor.composite_full_image(
-            self.base_image, editor.default_adjustments(), self.strokes, self.straighten_angle
-        )
-        self.base_image = baked
-        self.strokes = []
-        self.straighten_angle = 0.0
-        self.scale_straighten.set_value(0.0)
+        self._bake_pending_straighten()
         self._sync_resize_spins()
         self._refresh_editor_preview()
         self._populate_exif_views(self.current_exif)
@@ -2242,13 +2312,12 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         nw = int(self.spin_w.get_value())
         nh = int(self.spin_h.get_value())
         self._push_history()
-        baked = editor.composite_full_image(
-            self.base_image, editor.default_adjustments(), self.strokes, self.straighten_angle
+        self._bake_pending_straighten()
+        old_w, old_h = self.base_image.size
+        self.base_image = editor.resize_image(self.base_image, nw, nh)
+        self.strokes = editor.transform_strokes_resize(
+            self.strokes, old_w, old_h, self.base_image.width, self.base_image.height
         )
-        self.base_image = editor.resize_image(baked, nw, nh)
-        self.strokes = []
-        self.straighten_angle = 0.0
-        self.scale_straighten.set_value(0.0)
         self._sync_resize_spins()
         self._refresh_editor_preview()
         self.canvas.zoom_fit()
@@ -2369,12 +2438,15 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
     def _run_debounced_preview(self):
         self._adj_debounce_id = None
+        if getattr(self, "_destroyed", False):
+            return False
         self._refresh_editor_preview()
         return False
 
     def _on_adj_slider_changed(self, key, val):
         if self._syncing_adj_widgets:
             return
+        self._begin_slider_undo(f"adj:{key}")
         self.adjustments[key] = val
         if key == "warmth":
             self.adj_labels[key].set_text(f"{int(round(val)):+d}")
@@ -2424,12 +2496,14 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         )
 
     def _copy_current_to_clipboard(self):
-        img = self._build_final_edited_image() if self.edit_mode else self.base_image
+        use_edited = self.edit_mode or self._has_edits()
+        img = self._build_final_edited_image() if use_edited else self.base_image
         if img is None:
             return
         try:
-            editor.copy_pil_to_clipboard(img, Gdk.Display.get_default())
-            self._toast(t("toast_copied" if self.edit_mode else "toast_copied_viewer"))
+            display = self.get_display() or Gdk.Display.get_default()
+            editor.copy_pil_to_clipboard(img, display)
+            self._toast(t("toast_copied" if use_edited else "toast_copied_viewer"))
         except Exception as exc:
             self._toast(t("toast_copy_err", err=str(exc)))
 
@@ -2517,8 +2591,8 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             dest = os.path.join(folder, fname)
             dlg.close()
             try:
-                editor.save_pil_image(final_img, dest, fmt=fmt_name)
-                self._toast(t("toast_saved", name=os.path.basename(dest)))
+                saved_path = editor.save_pil_image(final_img, dest, fmt=fmt_name)
+                self._toast(t("toast_saved", name=os.path.basename(saved_path)))
                 self.all_gallery_items = []
             except Exception as exc:
                 self._toast(t("toast_save_err", err=str(exc)))
@@ -2535,6 +2609,10 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             self._toast(t("overwrite_raw_note"))
             self._open_save_copy_dialog()
             return
+        is_anim = bool(getattr(self.canvas, "anim_frames", None))
+        if not editor.can_overwrite_in_place(self.current_path, is_animated=is_anim):
+            self._open_save_copy_dialog()
+            return
 
         fname = os.path.basename(self.current_path)
         responses = [
@@ -2549,18 +2627,19 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             if final_img is None:
                 return
             try:
-                editor.save_pil_image(final_img, self.current_path)
+                saved_path = editor.save_pil_image(final_img, self.current_path)
+                self._reset_slider_undo_session()
+                self.current_path = saved_path
                 self.base_image = final_img
                 self.strokes = []
                 self.adjustments = editor.default_adjustments()
-                self.straighten_angle = 0.0
-                self.scale_straighten.set_value(0.0)
+                self._set_straighten_value(0.0)
                 self._sync_adjustment_widgets()
                 self.history.clear()
                 self._update_undo_redo_buttons()
                 self._refresh_editor_preview()
                 self.all_gallery_items = []
-                self._toast(t("toast_saved", name=fname))
+                self._toast(t("toast_saved", name=os.path.basename(saved_path)))
             except Exception as exc:
                 self._toast(t("toast_save_err", err=str(exc)))
 
