@@ -357,13 +357,18 @@ def draw_stroke_on_cairo(ctx, stroke, scale_factor=1.0):
 
     elif tool == "highlighter":
         pts = stroke.get("points", [])
+        hl_w = max(12.0, width * 2.8)
         if len(pts) >= 2:
             ctx.set_source_rgba(*hex_to_rgba(color_hex, 0.38))
-            ctx.set_line_width(max(12.0, width * 2.8))
+            ctx.set_line_width(hl_w)
             ctx.move_to(pts[0][0], pts[0][1])
             for x, y in pts[1:]:
                 ctx.line_to(x, y)
             ctx.stroke()
+        elif len(pts) == 1:
+            ctx.set_source_rgba(*hex_to_rgba(color_hex, 0.38))
+            ctx.arc(pts[0][0], pts[0][1], hl_w / 2.0, 0, math.tau)
+            ctx.fill()
 
     elif tool == "arrow":
         x1, y1 = stroke.get("x1", 0.0), stroke.get("y1", 0.0)
@@ -563,6 +568,44 @@ NON_DIRECT_SAVE_EXTS = {
 
 EXIF_SUPPORTED_FORMATS = {"JPEG", "WEBP", "TIFF"}
 
+FMT_DEFAULT_EXT = {
+    "PNG": ".png",
+    "JPEG": ".jpg",
+    "WEBP": ".webp",
+    "BMP": ".bmp",
+    "TIFF": ".tiff",
+    "GIF": ".gif",
+}
+
+
+def sanitize_image_filename(raw_name, fallback_name="image_edited.png", ext=".png"):
+    """Strip path separators and '..' traversal tokens, and enforce container ext."""
+    clean_ext = ext if str(ext).startswith(".") else f".{ext}"
+    clean_ext = clean_ext.lower()
+
+    def _clean(text):
+        s = str(text or "").replace("\x00", "").strip().replace("\\", "/")
+        parts = [p for p in s.split("/") if p and p not in (".", "..")]
+        cand = parts[-1] if parts else ""
+        while ".." in cand:
+            cand = cand.replace("..", "")
+        return cand.strip(" .")
+
+    name = _clean(raw_name)
+    if not name:
+        name = _clean(fallback_name) or f"image_edited{clean_ext}"
+
+    cur_ext = os.path.splitext(name)[1].lower()
+    jpeg_alias = (clean_ext in (".jpg", ".jpeg") and cur_ext in (".jpg", ".jpeg"))
+    tif_alias = (clean_ext in (".tif", ".tiff") and cur_ext in (".tif", ".tiff"))
+    if cur_ext != clean_ext and not jpeg_alias and not tif_alias:
+        stem = os.path.splitext(name)[0].strip(" .")
+        if not stem:
+            fb = _clean(fallback_name) or "image_edited"
+            stem = os.path.splitext(fb)[0].strip(" .") or "image_edited"
+        name = f"{stem}{clean_ext}"
+    return name
+
 
 def _is_animated_image_file(path):
     """Return True if path is a multi-frame animated GIF/WebP image."""
@@ -618,6 +661,13 @@ def save_pil_image(pil_img, dest_path, fmt=None, quality=92, exif_bytes=None):
         if ext in NON_DIRECT_SAVE_EXTS or (ext == ".gif" and fmt != "GIF"):
             target_path = _unique_png_copy_path(target_path)
             fmt = "PNG"
+        else:
+            expected_ext = FMT_DEFAULT_EXT.get(fmt)
+            if not expected_ext:
+                fmt = "PNG"
+                expected_ext = ".png"
+            if DIRECT_SAVE_EXTS.get(ext) != fmt:
+                target_path = f"{os.path.splitext(target_path)[0]}{expected_ext}"
     else:
         if not can_overwrite_in_place(target_path):
             target_path = _unique_png_copy_path(target_path)

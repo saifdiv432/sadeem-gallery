@@ -450,36 +450,57 @@ class ImageCanvas(Gtk.DrawingArea):
 
                 nw, nh = x1 - x0, y1 - y0
                 if self.crop_aspect:
-                    aspect = self.crop_aspect
+                    aspect = float(self.crop_aspect)
                     if mode in ("crop_n", "crop_s"):
                         nw = nh * aspect
                     elif mode in ("crop_e", "crop_w"):
-                        nh = nw / aspect
+                        pass
                     else:
-                        if nw / max(nh, 1.0) > aspect:
-                            nw = nh * aspect
-                        else:
-                            nh = nw / aspect
+                        nw = min(nw, nh * aspect)
+
+                    img_w_f = float(self.img_w)
+                    img_h_f = float(self.img_h)
                     if "w" in mode[5:]:
-                        x0 = x1 - nw
+                        max_w_avail = ox + ow
+                    elif "e" in mode[5:]:
+                        max_w_avail = img_w_f - ox
+                    else:
+                        cx = ox + ow / 2.0
+                        max_w_avail = 2.0 * min(cx, img_w_f - cx)
+
                     if "n" in mode[5:]:
-                        y0 = y1 - nh
-                    # Keep within image bounds
-                    if x0 < 0:
-                        x0 = 0.0
-                        nw = min(nw, self.img_w)
-                        nh = nw / aspect
-                    if y0 < 0:
-                        y0 = 0.0
-                        nh = min(nh, self.img_h)
-                        nw = nh * aspect
-                    if x0 + nw > self.img_w:
-                        nw = self.img_w - x0
-                        nh = nw / aspect
-                    if y0 + nh > self.img_h:
-                        nh = self.img_h - y0
-                        nw = nh * aspect
-                self.crop_rect = [x0, y0, max(min_sz, nw), max(min_sz, nh)]
+                        max_h_avail = oy + oh
+                    elif "s" in mode[5:]:
+                        max_h_avail = img_h_f - oy
+                    else:
+                        cy = oy + oh / 2.0
+                        max_h_avail = 2.0 * min(cy, img_h_f - cy)
+
+                    max_nw = max(1.0, min(max_w_avail, max_h_avail * aspect))
+                    min_nw = min(max_nw, max(min_sz, min_sz * aspect))
+                    nw = max(min_nw, min(nw, max_nw))
+                    nh = nw / aspect
+
+                    if "w" in mode[5:]:
+                        x0 = (ox + ow) - nw
+                    elif "e" in mode[5:]:
+                        x0 = ox
+                    else:
+                        x0 = (ox + ow / 2.0) - nw / 2.0
+
+                    if "n" in mode[5:]:
+                        y0 = (oy + oh) - nh
+                    elif "s" in mode[5:]:
+                        y0 = oy
+                    else:
+                        y0 = (oy + oh / 2.0) - nh / 2.0
+
+                    x0 = max(0.0, min(img_w_f - nw, x0))
+                    y0 = max(0.0, min(img_h_f - nh, y0))
+                else:
+                    nw = max(min_sz, nw)
+                    nh = max(min_sz, nh)
+                self.crop_rect = [x0, y0, nw, nh]
             self.queue_draw()
 
         elif self._drag_mode == "markup" and self.active_stroke:

@@ -310,7 +310,7 @@ def _probe_fast_metadata(path, ext, st):
         except Exception:
             pass
 
-    if ext in RAW_EXTS and (w <= 0 or h <= 0):
+    if ext in RAW_EXTS:
         rw, rh = _probe_raw_dimensions(path)
         if rw > 0 and rh > 0:
             w, h = rw, rh
@@ -881,14 +881,76 @@ def _fmt_shutter(val):
     return f"1/{denom} s"
 
 
+def _merge_magick_exif_info(path, info, pil_image=None, is_raw=False):
+    """Populate/enrich metadata dict via ImageMagick identify (essential for RAW & HEIC/AVIF)."""
+    mbin = _magick_bin()
+    if not mbin:
+        return
+    try:
+        fmt_str = (
+            "W=%w\nH=%h\nFMT=%m\nDATE=%[exif:DateTimeOriginal]\n"
+            "MAKE=%[exif:Make]\nMODEL=%[exif:Model]\nLENS=%[exif:LensModel]\n"
+            "FNUM=%[exif:FNumber]\nISO=%[exif:ISOSpeedRatings]\n"
+            "EXP=%[exif:ExposureTime]\nFOCAL=%[exif:FocalLength]"
+        )
+        with _magick_input_spec(path) as input_spec:
+            cmd = _magick_identify_cmd(mbin, fmt_str, input_spec)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False) if cmd else None
+        if not (res and res.returncode == 0 and res.stdout):
+            return
+        kv = {}
+        for line in res.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+        unknown = i18n.t("exif_unknown")
+        if kv.get("W") and kv.get("H") and pil_image is None:
+            info["dimensions"] = f"{kv['W']} × {kv['H']} px"
+        if kv.get("FMT") and not (is_raw and kv["FMT"].upper() in ("TIFF", "TIF")):
+            info["format"] = kv["FMT"]
+        dt = _parse_exif_datetime(kv.get("DATE"))
+        if dt:
+            info["date"] = dt.strftime("%Y-%m-%d  %H:%M:%S")
+        if kv.get("MODEL") and info["camera"] == unknown:
+            mk = kv.get("MAKE", "")
+            md = kv["MODEL"]
+            info["camera"] = f"{mk} {md}".strip() if (mk and mk.lower() not in md.lower()) else md
+        if kv.get("LENS") and info["lens"] == unknown:
+            info["lens"] = kv["LENS"]
+        if kv.get("FNUM") and info["aperture"] == unknown:
+            m = re.match(r"(\d+)\s*/\s*(\d+)", kv["FNUM"])
+            val = (int(m.group(1)) / int(m.group(2))) if (m and int(m.group(2))) else _fmt_rational(kv["FNUM"])
+            if val:
+                info["aperture"] = f"f/{val:.1f}"
+        if kv.get("ISO") and info["iso"] == unknown:
+            info["iso"] = f"ISO {kv['ISO']}"
+        if kv.get("EXP") and info["shutter"] == unknown:
+            if "/" in kv["EXP"]:
+                info["shutter"] = f"{kv['EXP']} s"
+            else:
+                sh = _fmt_shutter(kv["EXP"])
+                if sh:
+                    info["shutter"] = sh
+        if kv.get("FOCAL") and info["focal"] == unknown:
+            m = re.match(r"(\d+)\s*/\s*(\d+)", kv["FOCAL"])
+            val = (int(m.group(1)) / int(m.group(2))) if (m and int(m.group(2))) else _fmt_rational(kv["FOCAL"])
+            if val:
+                info["focal"] = f"{val:.0f} mm"
+    except Exception:
+        pass
+
+
 def extract_exif_info(path, pil_image=None):
     """Extract human-readable EXIF & file metadata dict."""
+    ext = os.path.splitext(path)[1].lower()
+    is_raw = ext in RAW_EXTS
+
     info = {
         "filename": os.path.basename(path),
         "folder": os.path.dirname(os.path.abspath(path)),
         "dimensions": i18n.t("exif_unknown"),
         "filesize": i18n.t("exif_unknown"),
-        "format": os.path.splitext(path)[1].lstrip(".").upper() or i18n.t("exif_unknown"),
+        "format": ext.lstrip(".").upper() or i18n.t("exif_unknown"),
         "date": i18n.t("exif_unknown"),
         "camera": i18n.t("exif_unknown"),
         "lens": i18n.t("exif_unknown"),
@@ -908,12 +970,17 @@ def extract_exif_info(path, pil_image=None):
     if pil_image is not None:
         info["dimensions"] = f"{pil_image.width} × {pil_image.height} px"
 
+    pillow_thumb_dims = None
+    pillow_ok = False
     # Try Pillow EXIF first
     try:
         with Image.open(path) as im:
-            if pil_image is None:
+            pillow_ok = True
+            if is_raw:
+                pillow_thumb_dims = f"{im.width} × {im.height} px"
+            elif pil_image is None:
                 info["dimensions"] = f"{im.width} × {im.height} px"
-            if im.format:
+            if im.format and not is_raw:
                 info["format"] = im.format
             exif = im.getexif()
             if exif:
@@ -962,59 +1029,14 @@ def extract_exif_info(path, pil_image=None):
                 if focal:
                     info["focal"] = f"{focal:.0f} mm"
     except Exception:
-        # Fallback for RAW/HEIC/AVIF via ImageMagick identify
-        mbin = _magick_bin()
-        if mbin:
-            try:
-                fmt_str = (
-                    "W=%w\nH=%h\nFMT=%m\nDATE=%[exif:DateTimeOriginal]\n"
-                    "MAKE=%[exif:Make]\nMODEL=%[exif:Model]\nLENS=%[exif:LensModel]\n"
-                    "FNUM=%[exif:FNumber]\nISO=%[exif:ISOSpeedRatings]\n"
-                    "EXP=%[exif:ExposureTime]\nFOCAL=%[exif:FocalLength]"
-                )
-                with _magick_input_spec(path) as input_spec:
-                    cmd = _magick_identify_cmd(mbin, fmt_str, input_spec)
-                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False) if cmd else None
-                if res and res.returncode == 0 and res.stdout:
-                    kv = {}
-                    for line in res.stdout.splitlines():
-                        if "=" in line:
-                            k, v = line.split("=", 1)
-                            kv[k.strip()] = v.strip()
-                    if kv.get("W") and kv.get("H") and info["dimensions"] == i18n.t("exif_unknown"):
-                        info["dimensions"] = f"{kv['W']} × {kv['H']} px"
-                    if kv.get("FMT"):
-                        info["format"] = kv["FMT"]
-                    dt = _parse_exif_datetime(kv.get("DATE"))
-                    if dt:
-                        info["date"] = dt.strftime("%Y-%m-%d  %H:%M:%S")
-                    if kv.get("MODEL"):
-                        mk = kv.get("MAKE", "")
-                        md = kv["MODEL"]
-                        info["camera"] = f"{mk} {md}".strip() if (mk and mk.lower() not in md.lower()) else md
-                    if kv.get("LENS"):
-                        info["lens"] = kv["LENS"]
-                    if kv.get("FNUM"):
-                        m = re.match(r"(\d+)\s*/\s*(\d+)", kv["FNUM"])
-                        val = (int(m.group(1)) / int(m.group(2))) if (m and int(m.group(2))) else _fmt_rational(kv["FNUM"])
-                        if val:
-                            info["aperture"] = f"f/{val:.1f}"
-                    if kv.get("ISO"):
-                        info["iso"] = f"ISO {kv['ISO']}"
-                    if kv.get("EXP"):
-                        if "/" in kv["EXP"]:
-                            info["shutter"] = f"{kv['EXP']} s"
-                        else:
-                            sh = _fmt_shutter(kv["EXP"])
-                            if sh:
-                                info["shutter"] = sh
-                    if kv.get("FOCAL"):
-                        m = re.match(r"(\d+)\s*/\s*(\d+)", kv["FOCAL"])
-                        val = (int(m.group(1)) / int(m.group(2))) if (m and int(m.group(2))) else _fmt_rational(kv["FOCAL"])
-                        if val:
-                            info["focal"] = f"{val:.0f} mm"
-            except Exception:
-                pass
+        pillow_ok = False
+
+    # For RAW formats (even TIFF-based CR2/NEF/DNG) or Pillow failures, query ImageMagick identify
+    if is_raw or not pillow_ok:
+        _merge_magick_exif_info(path, info, pil_image=pil_image, is_raw=is_raw)
+
+    if is_raw and info["dimensions"] == i18n.t("exif_unknown") and pillow_thumb_dims:
+        info["dimensions"] = pillow_thumb_dims
 
     return info
 

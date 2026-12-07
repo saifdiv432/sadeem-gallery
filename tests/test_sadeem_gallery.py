@@ -582,14 +582,255 @@ class TestWave4GalleryFixes(unittest.TestCase):
                     copied_img = mock_clip.call_args[0][0]
                     self.assertEqual(copied_img.size, final_img.size)
 
-                # _on_close_request cancels _adj_debounce_id and sets _destroyed = True
+                # _on_close_request intercepts unsaved edits, then cancels timers & sets _destroyed = True on discard/close
                 win._schedule_debounced_preview()
                 self.assertIsNotNone(win._adj_debounce_id)
-                win._on_close_request()
+                with mock.patch.object(win, "_prompt_close_unsaved_edits") as mock_prompt:
+                    self.assertTrue(win._on_close_request())
+                    mock_prompt.assert_called_once()
+                    self.assertFalse(win._destroyed)
+                win._discard_all_edits()
+                self.assertFalse(win._on_close_request())
                 self.assertTrue(win._destroyed)
                 self.assertIsNone(win._adj_debounce_id)
             finally:
                 win.destroy()
+
+
+class TestPhase1AuditGalleryFixes(unittest.TestCase):
+    """Regression tests verifying all Phase 1 audit fixes for sadeem-gallery."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp_dir = tempfile.mkdtemp(prefix="sadeem_gal_p1_")
+        cls.img1 = os.path.join(cls.tmp_dir, "sample1.png")
+        cls.img2 = os.path.join(cls.tmp_dir, "sample2.jpg")
+        Image.new("RGBA", (240, 160), (40, 120, 200, 255)).save(cls.img1)
+        Image.new("RGB", (240, 160), (200, 80, 40)).save(cls.img2)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp_dir, ignore_errors=True)
+
+    def test_sanitize_image_filename_and_format_extension_alignment(self):
+        self.assertEqual(
+            editor.sanitize_image_filename("../../evil/secret.png", "fallback.png", ext=".png"),
+            "secret.png",
+        )
+        self.assertEqual(
+            editor.sanitize_image_filename("/abs/path/photo..name.jpg", "fallback.png", ext=".png"),
+            "photoname.png",
+        )
+        self.assertEqual(
+            editor.sanitize_image_filename("../../../..", "fallback.webp", ext=".webp"),
+            "fallback.webp",
+        )
+        # Mismatched container extension with explicit fmt must auto-correct target path
+        with tempfile.TemporaryDirectory(prefix="sadeem_p1_fmt_") as d:
+            im = Image.new("RGBA", (32, 32), (10, 20, 30, 255))
+            mismatch_dest = os.path.join(d, "mismatch.jpg")
+            saved = editor.save_pil_image(im, mismatch_dest, fmt="PNG")
+            self.assertTrue(saved.endswith(".png"))
+            self.assertFalse(os.path.exists(mismatch_dest))
+            with Image.open(saved) as check_im:
+                self.assertEqual(check_im.format, "PNG")
+
+    def test_confirm_overwrite_original_checks_anim_surfaces_and_overwrite_prompt(self):
+        app = gallery_app.SadeemGalleryApp()
+        app.set_application_id("org.sadeem.Gallery.TestP1Save")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        app.register(None)
+        win = gallery_app.SadeemGalleryWindow(app)
+        try:
+            webp_path = os.path.join(self.tmp_dir, "static_holder.webp")
+            Image.new("RGBA", (64, 64), (255, 0, 0, 255)).save(webp_path, format="WEBP")
+            win.current_path = webp_path
+            win.current_is_raw = False
+            win.base_image = Image.new("RGBA", (64, 64), (255, 0, 0, 255))
+            win.canvas.anim_surfaces = [(editor.pil_to_cairo_surface(win.base_image), 80)]
+
+            seen_args = []
+            orig_can_ov = editor.can_overwrite_in_place
+            def spy_can_ov(path, is_animated=False):
+                seen_args.append((path, is_animated))
+                return orig_can_ov(path, is_animated=is_animated)
+
+            with mock.patch.object(editor, "can_overwrite_in_place", side_effect=spy_can_ov), \
+                 mock.patch.object(win, "_open_save_copy_dialog") as mock_save_copy:
+                win._confirm_overwrite_original()
+                self.assertEqual(seen_args, [(webp_path, True)])
+                mock_save_copy.assert_called_once()
+        finally:
+            win.force_close_window()
+
+    def test_command_line_file_uri_and_edit_file_uri(self):
+        from urllib.parse import quote
+        app = gallery_app.SadeemGalleryApp()
+        app.set_application_id("org.sadeem.Gallery.TestP1URI")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        app.register(None)
+        try:
+            uri1 = "file://" + quote(self.img1)
+            uri2 = "file://" + quote(self.img2)
+            self.assertEqual(gallery_app.resolve_local_path(uri1), os.path.abspath(self.img1))
+
+            with mock.patch.object(gallery_app.threading, "Thread"):
+                res1 = app.do_command_line(MockCommandLine(["sadeem-gallery", uri1]))
+                res2 = app.do_command_line(MockCommandLine(["sadeem-gallery", "--edit", uri2]))
+            self.assertEqual(res1, 0)
+            self.assertEqual(res2, 0)
+            wins = app.get_windows()
+            self.assertEqual(len(wins), 2)
+            by_path = {os.path.realpath(w.current_path): w for w in wins}
+            self.assertIn(os.path.realpath(self.img1), by_path)
+            self.assertIn(os.path.realpath(self.img2), by_path)
+            self.assertFalse(by_path[os.path.realpath(self.img1)]._pending_enter_edit)
+            self.assertTrue(by_path[os.path.realpath(self.img2)]._pending_enter_edit)
+        finally:
+            for w in list(app.get_windows()):
+                w.force_close_window()
+
+    def test_raw_dimensions_and_exif_override_tiff_thumbnail(self):
+        # RAW files (CR2/NEF/DNG) often have a valid 160x120 TIFF IFD0 thumbnail.
+        # _probe_fast_metadata and extract_exif_info must still query full RAW dimensions/format.
+        with tempfile.TemporaryDirectory(prefix="sadeem_p1_raw_") as d:
+            fake_cr2 = os.path.join(d, "eos_shot.cr2")
+            Image.new("RGB", (160, 120), (30, 60, 90)).save(fake_cr2, format="TIFF")
+            st = os.stat(fake_cr2)
+
+            identify_out = (
+                "W=6000\nH=4000\nFMT=CR2\nDATE=2026:12:07 10:00:00\n"
+                "MAKE=Canon\nMODEL=EOS R5\nLENS=RF 50mm\nFNUM=28/10\nISO=200\nEXP=1/250\nFOCAL=50/1\n"
+            )
+            with mock.patch.object(media, "_probe_raw_dimensions", return_value=(6000, 4000)) as mock_probe:
+                _dt, w, h, _anim, _dur, _dstr = media._probe_fast_metadata(fake_cr2, ".cr2", st)
+                mock_probe.assert_called_once_with(fake_cr2)
+                self.assertEqual((w, h), (6000, 4000))
+
+            with mock.patch.object(media, "_magick_bin", return_value="/usr/bin/magick"), \
+                 mock.patch.object(media, "_magick_identify_cmd", return_value=["magick", "identify", fake_cr2]), \
+                 mock.patch.object(media.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=identify_out, stderr="")):
+                info = media.extract_exif_info(fake_cr2)
+                self.assertEqual(info["dimensions"], "6000 × 4000 px")
+                self.assertEqual(info["format"], "CR2")
+                self.assertEqual(info["camera"], "Canon EOS R5")
+
+    def test_crop_aspect_lock_at_left_top_edges_and_highlighter_single_dot(self):
+        import canvas as canvas_mod
+        can = canvas_mod.ImageCanvas()
+        can.img_w = 400
+        can.img_h = 300
+        can.fit_mode = False
+        can.zoom = 1.0
+        can.crop_active = True
+        can.crop_aspect = 16.0 / 9.0
+        can.crop_rect = [40.0, 50.0, 160.0, 90.0]
+
+        # Drag left edge far past x=0 -> right edge (40+160=200) must stay anchored and aspect preserved
+        can._drag_start_screen = (40.0, 95.0)
+        can._drag_start_img = (40.0, 95.0)
+        can._drag_start_crop = list(can.crop_rect)
+        can._drag_mode = "crop_w"
+        can._on_drag_update(None, -200.0, 0.0)
+        rx, ry, rw, rh = can.crop_rect
+        self.assertGreaterEqual(rx, 0.0)
+        self.assertGreaterEqual(ry, 0.0)
+        self.assertLessEqual(rx + rw, 400.001)
+        self.assertLessEqual(ry + rh, 300.001)
+        self.assertAlmostEqual(rx + rw, 200.0, places=2)
+        self.assertAlmostEqual(rw / rh, 16.0 / 9.0, places=3)
+
+        # Single-point highlighter tap must render visible pixels
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 100, 100)
+        ctx = cairo.Context(surf)
+        editor.draw_stroke_on_cairo(ctx, {
+            "tool": "highlighter",
+            "color": "#ef4444",
+            "width": 6.0,
+            "points": [(50.0, 50.0)],
+        })
+        im_out = editor.cairo_surface_to_pil(surf)
+        self.assertGreater(im_out.getpixel((50, 50))[3], 0)
+
+    def test_straighten_preview_matches_composite_full_image(self):
+        app = gallery_app.SadeemGalleryApp()
+        app.set_application_id("org.sadeem.Gallery.TestP1Straighten")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        app.register(None)
+        win = gallery_app.SadeemGalleryWindow(app)
+        try:
+            win.current_path = self.img1
+            win.base_image = Image.new("RGBA", (240, 160), (30, 50, 70, 255))
+            win._set_edit_mode(True)
+            win.strokes = [{
+                "tool": "rect",
+                "color": "#22c55e",
+                "width": 6.0,
+                "x1": 60.0,
+                "y1": 40.0,
+                "x2": 180.0,
+                "y2": 120.0,
+            }]
+            win.straighten_angle = 12.0
+            win._refresh_editor_preview()
+            expected = win._build_final_edited_image()
+            self.assertEqual(win.preview_image.size, expected.size)
+            self.assertEqual(win.preview_image.tobytes(), expected.tobytes())
+            self.assertEqual(win.canvas.strokes, [])
+        finally:
+            win.force_close_window()
+
+    def test_keyboard_guards_dialogs_popovers_modifiers_and_unsaved_close(self):
+        from gi.repository import Gdk
+        app = gallery_app.SadeemGalleryApp()
+        app.set_application_id("org.sadeem.Gallery.TestP1Keys")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        app.register(None)
+        win = gallery_app.SadeemGalleryWindow(app)
+        try:
+            win.viewer_items = [{"path": self.img1, "name": "sample1.png"}]
+            win.viewer_index = 0
+            win.current_path = self.img1
+            win.base_image = Image.new("RGBA", (240, 160), (20, 40, 60, 255))
+            win.root_stack.set_visible_child_name("viewer")
+
+            # 1. Dialog open blocks Escape / Delete / Space
+            with mock.patch.object(win, "get_visible_dialog", return_value=object()):
+                self.assertFalse(win._on_key_pressed(None, Gdk.KEY_Escape, 0, Gdk.ModifierType(0)))
+                self.assertFalse(win._on_key_pressed(None, Gdk.KEY_Delete, 0, Gdk.ModifierType(0)))
+
+            # 2. Popover open yields keyboard handling
+            with mock.patch.object(win.more_popover, "get_visible", return_value=True):
+                self.assertFalse(win._on_key_pressed(None, Gdk.KEY_Escape, 0, Gdk.ModifierType(0)))
+
+            # 3. Alt/Ctrl modifiers block plain single-key shortcuts
+            self.assertFalse(win._on_key_pressed(None, Gdk.KEY_Right, 0, Gdk.ModifierType.ALT_MASK))
+            self.assertFalse(win._on_key_pressed(None, Gdk.KEY_space, 0, Gdk.ModifierType.CONTROL_MASK))
+
+            # 4. Focused SpinButton / Scale yields Space/Delete/Left/Right
+            with mock.patch.object(win, "get_focus", return_value=win.spin_w):
+                self.assertFalse(win._on_key_pressed(None, Gdk.KEY_Delete, 0, Gdk.ModifierType(0)))
+                self.assertFalse(win._on_key_pressed(None, Gdk.KEY_Right, 0, Gdk.ModifierType(0)))
+
+            # 5. Ctrl+S in edit mode opens Save Copy dialog
+            win._set_edit_mode(True)
+            with mock.patch.object(win, "_open_save_copy_dialog") as mock_save:
+                self.assertTrue(win._on_key_pressed(None, Gdk.KEY_s, 0, Gdk.ModifierType.CONTROL_MASK))
+                mock_save.assert_called_once()
+
+            # 6. Ctrl+W / Ctrl+Q call window.close()
+            with mock.patch.object(win, "close") as mock_close:
+                self.assertTrue(win._on_key_pressed(None, Gdk.KEY_w, 0, Gdk.ModifierType.CONTROL_MASK))
+                self.assertTrue(win._on_key_pressed(None, Gdk.KEY_q, 0, Gdk.ModifierType.CONTROL_MASK))
+                self.assertEqual(mock_close.call_count, 2)
+
+            # 7. New i18n keys present across all 10 locales
+            for loc in gallery_i18n.SUPPORTED_LANGUAGES:
+                for k in ("btn_replace", "close_unsaved_body", "confirm_overwrite_body", "confirm_overwrite_title"):
+                    val = gallery_i18n.STRINGS[loc].get(k, "")
+                    self.assertTrue(isinstance(val, str) and len(val.strip()) > 0, f"Missing {k} in {loc}")
+        finally:
+            win.force_close_window()
 
 
 if __name__ == "__main__":

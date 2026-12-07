@@ -81,6 +81,25 @@ def launch_video_editor(video_path):
         sys.stderr.write(f"Failed to launch video editor: {e}\n")
         return False
 
+
+def resolve_local_path(target):
+    """Resolve file:// URIs cleanly into absolute local filesystem paths."""
+    if not target:
+        return target
+    s = str(target).strip()
+    if s.startswith("file://"):
+        try:
+            p = Gio.File.new_for_uri(s).get_path()
+            if p:
+                return os.path.abspath(p)
+        except Exception:
+            pass
+        from urllib.parse import urlparse, unquote
+        parsed = urlparse(s)
+        if parsed.scheme == "file" and parsed.path:
+            return os.path.abspath(unquote(parsed.path))
+    return s
+
 MARKUP_COLORS = [
     ("#7a1c33", "Burgundy"),
     ("#0f4c5c", "Teal"),
@@ -409,7 +428,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self._setup_shortcuts()
         self.connect("close-request", self._on_close_request)
 
-    def _on_close_request(self, *_args):
+    def _cleanup_before_close(self):
         self._destroyed = True
         if self._adj_debounce_id is not None:
             try:
@@ -426,6 +445,48 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self._stop_slideshow()
         self.canvas.stop_animation()
         self.thumb_pool.shutdown(wait=False, cancel_futures=True)
+
+    def force_close_window(self):
+        self._force_closing = True
+        self._cleanup_before_close()
+        self.destroy()
+
+    def _discard_all_edits(self):
+        self._reset_slider_undo_session()
+        if self.history:
+            self.history.clear()
+        self.strokes = []
+        self.adjustments = editor.default_adjustments()
+        self._set_straighten_value(0.0)
+        self._sync_adjustment_widgets()
+
+    def _prompt_close_unsaved_edits(self):
+        responses = [
+            ("save", t("btn_save_copy"), Adw.ResponseAppearance.SUGGESTED),
+            ("discard", t("btn_discard"), Adw.ResponseAppearance.DESTRUCTIVE),
+            ("cancel", t("btn_cancel"), Adw.ResponseAppearance.DEFAULT),
+        ]
+
+        def _on_resp(rid):
+            if rid == "discard":
+                self._discard_all_edits()
+                self._force_closing = True
+                self.close()
+            elif rid == "save":
+                self._open_save_copy_dialog(close_after_save=True)
+
+        self._present_alert(
+            t("discard_title"),
+            t("close_unsaved_body"),
+            responses,
+            _on_resp,
+        )
+
+    def _on_close_request(self, *_args):
+        if self.edit_mode and self._has_edits() and not getattr(self, "_force_closing", False):
+            self._prompt_close_unsaved_edits()
+            return True
+        self._cleanup_before_close()
         return False
 
     def _clear_box(self, box):
@@ -486,15 +547,49 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
 
+    def _is_any_popover_open(self):
+        for attr in ("filter_popover", "more_popover", "exif_popover", "save_popover"):
+            pop = getattr(self, attr, None)
+            if pop is not None and pop.get_visible():
+                return True
+        return False
+
+    def _is_text_or_control_focused(self):
+        focus = self.get_focus()
+        if focus is None:
+            return False, False
+        is_editable = (
+            isinstance(focus, (Gtk.Editable, Gtk.Text, Gtk.Entry, Gtk.SearchEntry, Gtk.SpinButton))
+            or focus.get_ancestor(Gtk.SpinButton) is not None
+            or focus.get_ancestor(Gtk.Entry) is not None
+        )
+        is_scale = isinstance(focus, Gtk.Scale) or focus.get_ancestor(Gtk.Scale) is not None
+        return is_editable, is_scale
+
     def _on_key_pressed(self, _ctrl, keyval, _keycode, state):
+        if hasattr(self, "get_visible_dialog") and self.get_visible_dialog() is not None:
+            return False
+        if self._is_any_popover_open():
+            return False
+
         ctrl_down = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        alt_down = bool(state & Gdk.ModifierType.ALT_MASK)
+        super_down = bool(state & Gdk.ModifierType.SUPER_MASK)
+        plain_no_mods = (not ctrl_down) and (not alt_down) and (not super_down)
+        ctrl_only = ctrl_down and (not alt_down) and (not super_down)
+        is_editable, is_scale = self._is_text_or_control_focused()
+
+        if ctrl_only and keyval in (Gdk.KEY_q, Gdk.KEY_Q, Gdk.KEY_w, Gdk.KEY_W):
+            self.close()
+            return True
+
         cur_child = self.root_stack.get_visible_child_name()
         if cur_child == "gallery":
-            if ctrl_down and keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            if ctrl_only and keyval in (Gdk.KEY_f, Gdk.KEY_F):
                 self.search_bar.set_search_mode(True)
                 self.search_entry.grab_focus()
                 return True
-            if keyval == Gdk.KEY_Escape and self.search_bar.get_search_mode():
+            if plain_no_mods and keyval == Gdk.KEY_Escape and self.search_bar.get_search_mode():
                 self.search_entry.set_text("")
                 self.search_bar.set_search_mode(False)
                 return True
@@ -503,18 +598,21 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         if cur_child != "viewer":
             return False
 
-        if keyval == Gdk.KEY_F11:
+        if plain_no_mods and keyval == Gdk.KEY_F11:
             self._toggle_fullscreen()
             return True
 
-        if ctrl_down:
-            if keyval in (Gdk.KEY_c, Gdk.KEY_C):
+        if ctrl_only:
+            if keyval in (Gdk.KEY_c, Gdk.KEY_C) and not is_editable:
                 self._copy_current_to_clipboard()
                 return True
-            if self.edit_mode and keyval in (Gdk.KEY_z, Gdk.KEY_Z):
+            if self.edit_mode and keyval in (Gdk.KEY_s, Gdk.KEY_S):
+                self._open_save_copy_dialog()
+                return True
+            if self.edit_mode and not is_editable and keyval in (Gdk.KEY_z, Gdk.KEY_Z):
                 self._do_undo()
                 return True
-            if self.edit_mode and keyval in (Gdk.KEY_y, Gdk.KEY_Y):
+            if self.edit_mode and not is_editable and keyval in (Gdk.KEY_y, Gdk.KEY_Y):
                 self._do_redo()
                 return True
             if keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
@@ -530,7 +628,15 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
                 self.canvas.zoom_100()
                 return True
 
+        if not plain_no_mods:
+            return False
+
         if not self.edit_mode:
+            if is_editable or is_scale:
+                return False
+            focus = self.get_focus()
+            if keyval == Gdk.KEY_space and isinstance(focus, (Gtk.Button, Gtk.ToggleButton, Gtk.MenuButton, Gtk.CheckButton)):
+                return False
             if keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
                 self._confirm_trash_current()
                 return True
@@ -2197,14 +2303,19 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
     def _refresh_editor_preview(self):
         if self.base_image is None:
             return
-        img = editor.apply_adjustments_and_filter(self.base_image, self.adjustments)
-        for st in self.strokes:
-            if st.get("tool") == "blur":
-                img = editor.apply_blur_stroke_to_pil(img, st)
         if abs(self.straighten_angle) >= 0.05:
-            img = editor.straighten_image(img, self.straighten_angle)
-        self.preview_image = img
-        self.canvas.set_strokes(self.strokes)
+            # Match composite_full_image order (adjustments -> blur -> vector strokes -> straighten)
+            self.preview_image = editor.composite_full_image(
+                self.base_image, self.adjustments, self.strokes, self.straighten_angle
+            )
+            self.canvas.set_strokes([])
+        else:
+            img = editor.apply_adjustments_and_filter(self.base_image, self.adjustments)
+            for st in self.strokes:
+                if st.get("tool") == "blur":
+                    img = editor.apply_blur_stroke_to_pil(img, st)
+            self.preview_image = img
+            self.canvas.set_strokes(self.strokes)
         self.canvas.set_pil_image(self.preview_image, reset_view=False)
 
     # --- 1. Crop Handlers ---
@@ -2353,6 +2464,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
     def _on_canvas_stroke_finished(self, stroke):
         self._push_history()
+        self._bake_pending_straighten()
         self.strokes.append(stroke)
         if stroke.get("tool") == "blur":
             self._refresh_editor_preview()
@@ -2361,10 +2473,23 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self._update_undo_redo_buttons()
 
     def _on_canvas_text_click(self, ix, iy):
+        existing = getattr(self, "_text_dialog", None)
+        if existing is not None:
+            existing.present()
+            return
+
         dlg = Adw.Window(transient_for=self, modal=True)
         dlg.set_title(t("text_dialog_title"))
         dlg.set_default_size(380, -1)
         dlg.set_resizable(False)
+        self._text_dialog = dlg
+
+        def _on_text_close(*_a):
+            if getattr(self, "_text_dialog", None) is dlg:
+                self._text_dialog = None
+            return False
+
+        dlg.connect("close-request", _on_text_close)
 
         tv = Adw.ToolbarView()
         dlg.set_content(tv)
@@ -2382,6 +2507,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
         entry = Gtk.Entry()
         entry.set_placeholder_text(t("text_dialog_placeholder"))
+        entry.set_activates_default(True)
         box.append(entry)
 
         btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -2402,6 +2528,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             dlg.close()
             if txt:
                 self._push_history()
+                self._bake_pending_straighten()
                 self.strokes.append({
                     "tool": "text",
                     "text": txt,
@@ -2413,9 +2540,20 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
                 self.canvas.set_strokes(self.strokes)
                 self._update_undo_redo_buttons()
 
+        def _on_dlg_key(_c, keyval, _kc, _st):
+            if keyval == Gdk.KEY_Escape:
+                dlg.close()
+                return True
+            return False
+
+        kctrl = Gtk.EventControllerKey()
+        kctrl.connect("key-pressed", _on_dlg_key)
+        dlg.add_controller(kctrl)
+
         entry.connect("activate", _commit)
         b_ok.connect("clicked", _commit)
         btns.append(b_ok)
+        dlg.set_default_widget(b_ok)
         dlg.present()
         entry.grab_focus()
 
@@ -2507,9 +2645,26 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         except Exception as exc:
             self._toast(t("toast_copy_err", err=str(exc)))
 
-    def _open_save_copy_dialog(self):
+    def _save_copy_to_path(self, final_img, dest, fmt_name, close_after_save=False):
+        try:
+            saved_path = editor.save_pil_image(final_img, dest, fmt=fmt_name)
+            self._toast(t("toast_saved", name=os.path.basename(saved_path)))
+            self.all_gallery_items = []
+            if close_after_save:
+                self._discard_all_edits()
+                self._force_closing = True
+                self.close()
+        except Exception as exc:
+            self._toast(t("toast_save_err", err=str(exc)))
+
+    def _open_save_copy_dialog(self, close_after_save=False):
         final_img = self._build_final_edited_image()
         if final_img is None or not self.current_path:
+            return
+
+        existing = getattr(self, "_save_copy_dialog", None)
+        if existing is not None:
+            existing.present()
             return
 
         folder = os.path.dirname(os.path.abspath(self.current_path))
@@ -2526,6 +2681,14 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         dlg.set_title(t("save_dialog_title"))
         dlg.set_default_size(420, -1)
         dlg.set_resizable(False)
+        self._save_copy_dialog = dlg
+
+        def _on_save_close(*_a):
+            if getattr(self, "_save_copy_dialog", None) is dlg:
+                self._save_copy_dialog = None
+            return False
+
+        dlg.connect("close-request", _on_save_close)
 
         tv = Adw.ToolbarView()
         dlg.set_content(tv)
@@ -2548,6 +2711,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
         entry = Gtk.Entry()
         entry.set_text(f"{stem}_edited{formats[default_fmt_idx][1]}")
+        entry.set_activates_default(True)
         box.append(entry)
 
         lbl_fmt = Gtk.Label(label=t("save_dialog_fmt"))
@@ -2562,8 +2726,12 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         def _on_fmt_changed(dd, _ps):
             idx = dd.get_selected()
             if 0 <= idx < len(formats):
-                cur_stem = os.path.splitext(entry.get_text().strip())[0] or f"{stem}_edited"
-                entry.set_text(cur_stem + formats[idx][1])
+                target_ext = formats[idx][1]
+                updated = editor.sanitize_image_filename(
+                    entry.get_text(), f"{stem}_edited{target_ext}", ext=target_ext
+                )
+                if updated != entry.get_text():
+                    entry.set_text(updated)
 
         dd_fmt.connect("notify::selected", _on_fmt_changed)
         box.append(dd_fmt)
@@ -2585,21 +2753,49 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         def _do_save(*_a):
             idx = dd_fmt.get_selected()
             fmt_name, ext = formats[idx] if 0 <= idx < len(formats) else formats[0]
-            fname = entry.get_text().strip() or f"{stem}_edited{ext}"
-            if not os.path.splitext(fname)[1]:
-                fname += ext
+            fname = editor.sanitize_image_filename(
+                entry.get_text(), f"{stem}_edited{ext}", ext=ext
+            )
             dest = os.path.join(folder, fname)
             dlg.close()
-            try:
-                saved_path = editor.save_pil_image(final_img, dest, fmt=fmt_name)
-                self._toast(t("toast_saved", name=os.path.basename(saved_path)))
-                self.all_gallery_items = []
-            except Exception as exc:
-                self._toast(t("toast_save_err", err=str(exc)))
+
+            if os.path.exists(dest):
+                responses = [
+                    ("replace", t("btn_replace"), Adw.ResponseAppearance.DESTRUCTIVE),
+                    ("cancel", t("btn_cancel"), Adw.ResponseAppearance.DEFAULT),
+                ]
+
+                def _on_overwrite_resp(rid):
+                    if rid == "replace":
+                        self._save_copy_to_path(
+                            final_img, dest, fmt_name, close_after_save=close_after_save
+                        )
+
+                self._present_alert(
+                    t("confirm_overwrite_title"),
+                    t("confirm_overwrite_body", name=fname),
+                    responses,
+                    _on_overwrite_resp,
+                )
+            else:
+                self._save_copy_to_path(
+                    final_img, dest, fmt_name, close_after_save=close_after_save
+                )
+
+        def _on_dlg_key(_c, keyval, _kc, _st):
+            if keyval == Gdk.KEY_Escape:
+                dlg.close()
+                return True
+            return False
+
+        kctrl = Gtk.EventControllerKey()
+        kctrl.connect("key-pressed", _on_dlg_key)
+        dlg.add_controller(kctrl)
 
         entry.connect("activate", _do_save)
         b_save.connect("clicked", _do_save)
         btns.append(b_save)
+        dlg.set_default_widget(b_save)
         dlg.present()
 
     def _confirm_overwrite_original(self):
@@ -2609,7 +2805,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             self._toast(t("overwrite_raw_note"))
             self._open_save_copy_dialog()
             return
-        is_anim = bool(getattr(self.canvas, "anim_frames", None))
+        is_anim = bool(getattr(self.canvas, "anim_surfaces", None))
         if not editor.can_overwrite_in_place(self.current_path, is_animated=is_anim):
             self._open_save_copy_dialog()
             return
@@ -2696,18 +2892,20 @@ class SadeemGalleryApp(Adw.Application):
         if "--edit" in args:
             idx = args.index("--edit")
             if idx + 1 < len(args):
-                edit_path = args[idx + 1]
+                edit_path = resolve_local_path(args[idx + 1])
         else:
             for a in args:
                 if a.startswith("--edit="):
-                    edit_path = a.split("=", 1)[1]
+                    edit_path = resolve_local_path(a.split("=", 1)[1])
                     break
 
         if not edit_path:
             for a in args:
-                if not a.startswith("-") and os.path.isfile(a):
-                    open_path = a
-                    break
+                if not a.startswith("-"):
+                    cand = resolve_local_path(a)
+                    if cand and os.path.isfile(cand):
+                        open_path = cand
+                        break
 
         target_path = edit_path or open_path
         is_edit = bool(edit_path)
