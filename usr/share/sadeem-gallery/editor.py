@@ -142,6 +142,9 @@ def apply_adjustments_and_filter(pil_img, adj):
     exif_bytes = pil_img.info.get("exif")
     if exif_bytes:
         out.info["exif"] = exif_bytes
+    icc_bytes = pil_img.info.get("icc_profile")
+    if icc_bytes:
+        out.info["icc_profile"] = icc_bytes
     return out
 
 
@@ -468,6 +471,7 @@ def composite_full_image(base_img, adjustments, strokes, straighten_angle=0.0):
     if base_img is None:
         return None
     exif_bytes = base_img.info.get("exif")
+    icc_bytes = base_img.info.get("icc_profile")
     img = apply_adjustments_and_filter(base_img, adjustments)
 
     # Apply blur/pixelate regions directly onto pixels first
@@ -489,8 +493,11 @@ def composite_full_image(base_img, adjustments, strokes, straighten_angle=0.0):
     if abs(straighten_angle) >= 0.05:
         img = straighten_image(img, straighten_angle)
 
-    if exif_bytes and img is not None:
-        img.info["exif"] = exif_bytes
+    if img is not None:
+        if exif_bytes:
+            img.info["exif"] = exif_bytes
+        if icc_bytes:
+            img.info["icc_profile"] = icc_bytes
     return img
 
 
@@ -679,9 +686,12 @@ def save_pil_image(pil_img, dest_path, fmt=None, quality=92, exif_bytes=None):
     os.makedirs(dest_dir, exist_ok=True)
 
     raw_exif = exif_bytes if exif_bytes is not None else pil_img.info.get("exif")
+    icc_profile = pil_img.info.get("icc_profile")
     save_kwargs = {}
     if raw_exif and fmt in EXIF_SUPPORTED_FORMATS:
         save_kwargs["exif"] = raw_exif
+    if icc_profile and fmt in ("JPEG", "PNG", "WEBP", "TIFF"):
+        save_kwargs["icc_profile"] = icc_profile
 
     tmp_path = None
     try:
@@ -704,7 +714,8 @@ def save_pil_image(pil_img, dest_path, fmt=None, quality=92, exif_bytes=None):
         elif fmt == "WEBP":
             pil_img.save(tmp_path, format="WEBP", quality=quality, method=4, **save_kwargs)
         elif fmt == "PNG":
-            pil_img.save(tmp_path, format="PNG", optimize=True)
+            png_kw = {"icc_profile": icc_profile} if icc_profile else {}
+            pil_img.save(tmp_path, format="PNG", optimize=True, **png_kw)
         else:
             pil_img.save(tmp_path, format=fmt, **save_kwargs)
 

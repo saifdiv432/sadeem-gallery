@@ -833,5 +833,185 @@ class TestPhase1AuditGalleryFixes(unittest.TestCase):
             win.force_close_window()
 
 
+class TestPhase2AuditGalleryFixes(unittest.TestCase):
+    """Regression tests verifying all Phase 2 audit fixes for sadeem-gallery."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp_dir = tempfile.mkdtemp(prefix="sadeem_gal_p2_")
+        cls.img_small = os.path.join(cls.tmp_dir, "small.png")
+        Image.new("RGBA", (120, 80), (40, 80, 120, 255)).save(cls.img_small)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp_dir, ignore_errors=True)
+
+    def test_downscaled_preview_preserves_full_resolution_export(self):
+        app = gallery_app.SadeemGalleryApp()
+        app.set_application_id("org.sadeem.Gallery.TestP2Proxy")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        app.register(None)
+        win = gallery_app.SadeemGalleryWindow(app)
+        try:
+            win.current_path = self.img_small
+            win.base_image = Image.new("RGBA", (3200, 2400), (60, 100, 140, 255))
+            win._set_edit_mode(True)
+
+            self.assertEqual(win.preview_image.size, (1600, 1200))
+            self.assertAlmostEqual(win._preview_scale, 0.5, places=4)
+
+            # Adding a stroke in preview space scales back to full-res base_image space
+            win._on_canvas_stroke_finished({
+                "tool": "rect",
+                "color": "#ef4444",
+                "width": 5.0,
+                "x1": 100.0,
+                "y1": 200.0,
+                "x2": 300.0,
+                "y2": 400.0,
+            })
+            self.assertEqual(len(win.strokes), 1)
+            self.assertAlmostEqual(win.strokes[0]["x1"], 200.0, places=2)
+            self.assertAlmostEqual(win.strokes[0]["y2"], 800.0, places=2)
+
+            # Final compositing keeps full 3200x2400 dimensions
+            final_img = win._build_final_edited_image()
+            self.assertEqual(final_img.size, (3200, 2400))
+        finally:
+            win.force_close_window()
+
+    def test_canvas_unrealize_stops_animation_timer_and_animated_frame_limits(self):
+        import canvas as canvas_mod
+        can = canvas_mod.ImageCanvas()
+        f1 = Image.new("RGBA", (128, 96), (255, 0, 0, 255))
+        f2 = Image.new("RGBA", (128, 96), (0, 255, 0, 255))
+        can.set_animated_frames([(f1, 60), (f2, 60)])
+        self.assertIsNotNone(can._anim_timer)
+        self.assertEqual(len(can.anim_surfaces), 2)
+
+        can._on_unrealize(can)
+        self.assertIsNone(can._anim_timer)
+        self.assertEqual(can.anim_surfaces, [])
+
+        # Animated GIF load enforces max_dim downscale cap safely
+        gif_path = os.path.join(self.tmp_dir, "big_anim.gif")
+        Image.new("RGB", (200, 100), (255, 0, 0)).save(
+            gif_path,
+            save_all=True,
+            append_images=[Image.new("RGB", (200, 100), (0, 0, 255))],
+            duration=60,
+            loop=0,
+        )
+        frames = media.load_animated_frames(gif_path, max_dim=64)
+        self.assertIsNotNone(frames)
+        self.assertEqual(len(frames), 2)
+        self.assertLessEqual(max(frames[0][0].size), 64)
+
+    def test_atomic_save_settings_mtime_ns_cache_and_meta_prune(self):
+        with tempfile.TemporaryDirectory(prefix="sadeem_p2_cache_") as d:
+            cfg_dir = os.path.join(d, "cfg")
+            cache_dir = os.path.join(d, "cache")
+            thumb_dir = os.path.join(cache_dir, "thumbs")
+            photos_dir = os.path.join(d, "photos")
+            os.makedirs(photos_dir, exist_ok=True)
+            p_keep = os.path.join(photos_dir, "keep.png")
+            p_del = os.path.join(photos_dir, "gone.png")
+            Image.new("RGB", (80, 60), (10, 20, 30)).save(p_keep)
+            Image.new("RGB", (80, 60), (40, 50, 60)).save(p_del)
+
+            with mock.patch.multiple(
+                media,
+                CONFIG_DIR=cfg_dir,
+                SETTINGS_PATH=os.path.join(cfg_dir, "settings.json"),
+                CACHE_DIR=cache_dir,
+                THUMB_CACHE_DIR=thumb_dir,
+                META_CACHE_FILE=os.path.join(cache_dir, "meta.json"),
+            ):
+                # 1. Atomic save_settings via os.replace with no .tmp leftovers
+                media.save_settings({"extra_folders": [photos_dir]})
+                self.assertEqual(media.load_settings()["extra_folders"], [photos_dir])
+                self.assertEqual([fn for fn in os.listdir(cfg_dir) if ".tmp" in fn], [])
+
+                # 2. Sub-second mtime_ns invalidation produces distinct thumbnail cache paths
+                c1 = media._thumb_cache_path(p_keep, 1700000000.0, 500, mtime_ns=1700000000000000100)
+                c2 = media._thumb_cache_path(p_keep, 1700000000.0, 500, mtime_ns=1700000000000000200)
+                self.assertNotEqual(c1, c2)
+
+                # 3. scan_directories caches both, then prunes p_del when deleted
+                items1 = media.scan_directories([photos_dir])
+                self.assertEqual(len(items1), 2)
+                cache1 = media.load_meta_cache()
+                self.assertIn(os.path.realpath(p_del), cache1)
+
+                os.unlink(p_del)
+                items2 = media.scan_directories([photos_dir])
+                self.assertEqual(len(items2), 1)
+                cache2 = media.load_meta_cache()
+                self.assertIn(os.path.realpath(p_keep), cache2)
+                self.assertNotIn(os.path.realpath(p_del), cache2)
+
+    def test_icc_profile_preservation_unique_wallpaper_and_unified_video_exts(self):
+        from gi.repository import Pango
+
+        # 1. icc_profile preserved across adjust -> composite -> PNG & JPEG save
+        from PIL import ImageCms
+        srgb_prof = ImageCms.createProfile("sRGB")
+        icc_bytes = ImageCms.ImageCmsProfile(srgb_prof).tobytes()
+
+        with tempfile.TemporaryDirectory(prefix="sadeem_p2_icc_") as d:
+            im = Image.new("RGBA", (32, 32), (100, 150, 200, 255))
+            im.info["icc_profile"] = icc_bytes
+            comp = editor.composite_full_image(im, editor.default_adjustments(), [])
+            self.assertEqual(comp.info.get("icc_profile"), icc_bytes)
+
+            for ext, fmt in ((".png", "PNG"), (".jpg", "JPEG")):
+                dest = os.path.join(d, f"out{ext}")
+                editor.save_pil_image(comp, dest, fmt=fmt)
+                with Image.open(dest) as reopened:
+                    self.assertEqual(reopened.info.get("icc_profile"), icc_bytes)
+
+        # 2. Unique changing wallpaper path for non-GNOME-native extensions (HEIC/RAW/AVIF)
+        with tempfile.TemporaryDirectory(prefix="sadeem_p2_wp_") as home_tmp:
+            bg_dir = os.path.join(home_tmp, ".local/share/backgrounds")
+            os.makedirs(bg_dir, exist_ok=True)
+            stale = os.path.join(bg_dir, "sadeem-gallery-wallpaper-old.jpg")
+            with open(stale, "wb") as fp:
+                fp.write(b"OLD")
+
+            heic_src = os.path.join(home_tmp, "photo.heic")
+            sample_im = Image.new("RGBA", (64, 64), (80, 120, 160, 255))
+
+            with mock.patch("media.os.path.expanduser", side_effect=lambda p: p.replace("~", home_tmp)), \
+                 mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME"}), \
+                 mock.patch("media.shutil.which", side_effect=lambda c: "/usr/bin/gsettings" if c == "gsettings" else None), \
+                 mock.patch("media.subprocess.run", return_value=mock.Mock(returncode=0)):
+                wp1 = media.set_desktop_wallpaper(heic_src, pil_image=sample_im)
+                self.assertFalse(os.path.exists(stale))
+                self.assertTrue(os.path.isfile(wp1))
+                wp2 = media.set_desktop_wallpaper(heic_src, pil_image=sample_im)
+                self.assertNotEqual(wp1, wp2)
+                self.assertFalse(os.path.exists(wp1))
+                self.assertTrue(os.path.isfile(wp2))
+
+        # 3. Unified expanded VIDEO_EXTS & UI/i18n polish
+        self.assertIs(media.VIDEO_EXTS, video_utils.VIDEO_EXTS)
+        for ext in (".m4v", ".flv", ".ts", ".m2ts", ".3gp", ".ogv", ".wmv", ".mpeg"):
+            self.assertIn(ext, media.VIDEO_EXTS)
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("i18n.locale.getlocale", return_value=("de_DE", "UTF-8")):
+            self.assertEqual(gallery_i18n.detect_lang(), "de")
+
+        app = gallery_app.SadeemGalleryApp()
+        app.set_application_id("org.sadeem.Gallery.TestP2UI")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        app.register(None)
+        win = gallery_app.SadeemGalleryWindow(app)
+        try:
+            self.assertEqual(win.lbl_viewer_meta.get_ellipsize(), Pango.EllipsizeMode.END)
+        finally:
+            win.force_close_window()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,10 @@ import shutil
 import subprocess
 import tempfile
 
-VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi"}
+VIDEO_EXTS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".avi",
+    ".m4v", ".flv", ".ts", ".m2ts", ".3gp", ".ogv", ".wmv", ".mpeg",
+}
 
 _FFPROBE_BIN = shutil.which("ffprobe")
 _FFMPEG_BIN = shutil.which("ffmpeg")

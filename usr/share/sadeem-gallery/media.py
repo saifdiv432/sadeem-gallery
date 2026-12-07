@@ -22,6 +22,7 @@ from gi.repository import GLib
 from PIL import ExifTags, Image, ImageOps
 
 import i18n
+import video_utils
 
 CONFIG_DIR = os.path.expanduser("~/.config/sadeem-gallery")
 SETTINGS_PATH = os.path.join(CONFIG_DIR, "settings.json")
@@ -41,7 +42,7 @@ RAW_EXTS = {
     ".raf", ".orf", ".rw2", ".raw", ".pef", ".srw",
 }
 
-VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi"}
+VIDEO_EXTS = video_utils.VIDEO_EXTS
 
 ALL_IMAGE_EXTS = STANDARD_EXTS | RAW_EXTS
 ALL_MEDIA_EXTS = ALL_IMAGE_EXTS | VIDEO_EXTS
@@ -158,11 +159,21 @@ def load_settings():
 
 def save_settings(settings):
     ensure_dirs()
+    tmp = None
     try:
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+        tmp = f"{SETTINGS_PATH}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(settings, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, SETTINGS_PATH)
+        tmp = None
     except Exception:
         pass
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def get_scan_directories(settings=None):
@@ -484,6 +495,7 @@ def scan_directories(directories):
                     continue
 
                 ext = os.path.splitext(full)[1].lower()
+                mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
                 cached = meta_cache.get(real)
                 if (
                     cached
@@ -510,6 +522,7 @@ def scan_directories(directories):
                     dt, w, h, animated, duration, duration_str = _probe_fast_metadata(full, ext, st)
                     meta_cache[real] = {
                         "mtime": st.st_mtime,
+                        "mtime_ns": mtime_ns,
                         "dt": dt.isoformat() if dt else None,
                         "width": w,
                         "height": h,
@@ -525,6 +538,7 @@ def scan_directories(directories):
                     "name": fname,
                     "ext": ext,
                     "mtime": st.st_mtime,
+                    "mtime_ns": mtime_ns,
                     "size": st.st_size,
                     "dt": dt,
                     "width": w,
@@ -536,6 +550,18 @@ def scan_directories(directories):
                     "duration_str": duration_str,
                     "is_screenshot": is_screenshot_item(full, fname),
                 })
+
+    dir_prefixes = tuple(os.path.realpath(d) for d in directories if os.path.isdir(d))
+    stale_keys = [
+        k for k in meta_cache
+        if k not in seen and (
+            any(k == dp or k.startswith(dp + os.sep) for dp in dir_prefixes)
+            or (os.path.isdir(os.path.dirname(k)) and not os.path.exists(k))
+        )
+    ]
+    for k in stale_keys:
+        meta_cache.pop(k, None)
+        dirty = True
 
     if dirty:
         save_meta_cache(meta_cache)
@@ -628,9 +654,10 @@ def group_items_by_date(items):
     return groups
 
 
-def _thumb_cache_path(path, mtime, size):
+def _thumb_cache_path(path, mtime, size, mtime_ns=None):
     ensure_dirs()
-    sig = f"{os.path.realpath(path)}|{int(mtime)}|{size}|{THUMB_SIZE}"
+    ts_token = int(mtime_ns) if mtime_ns is not None else f"{float(mtime):.6f}"
+    sig = f"{os.path.realpath(path)}|{ts_token}|{size}|{THUMB_SIZE}"
     h = hashlib.md5(sig.encode("utf-8", errors="ignore")).hexdigest()
     return os.path.join(THUMB_CACHE_DIR, f"{h}.jpg")
 
@@ -703,7 +730,9 @@ def _magick_decode_to_pil(path, max_dim=None):
 def get_or_create_thumbnail(item):
     """Generate and cache a 220x220 JPEG thumbnail on disk, returning its path or None."""
     path = item["path"]
-    cache_path = _thumb_cache_path(path, item.get("mtime", 0), item.get("size", 0))
+    cache_path = _thumb_cache_path(
+        path, item.get("mtime", 0), item.get("size", 0), mtime_ns=item.get("mtime_ns")
+    )
     if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
         return cache_path
 
@@ -828,8 +857,8 @@ def load_full_image(path):
         return _magick_decode_to_pil(path)
 
 
-def load_animated_frames(path, max_frames=240):
-    """Return list of (PIL.Image RGBA, duration_ms) if animated GIF/WebP, else None."""
+def load_animated_frames(path, max_frames=160, max_dim=1600, max_bytes=192 * 1024 * 1024):
+    """Return list of (PIL.Image RGBA, duration_ms) with bounded resolution/memory budget."""
     ext = os.path.splitext(path)[1].lower()
     if ext not in (".gif", ".webp"):
         return None
@@ -838,13 +867,29 @@ def load_animated_frames(path, max_frames=240):
             n_frames = getattr(im, "n_frames", 1)
             if not getattr(im, "is_animated", False) or n_frames <= 1:
                 return None
+            orient = 1
+            try:
+                orient = int(im.getexif().get(274, 1) or 1)
+            except Exception:
+                orient = 1
             frames = []
             count = min(n_frames, max_frames)
+            total_bytes = 0
             for idx in range(count):
                 im.seek(idx)
                 delay = int(im.info.get("duration", 80) or 80)
                 delay = max(25, min(delay, 2000))
-                frames.append((im.convert("RGBA"), delay))
+                frame = im.convert("RGBA")
+                if orient in (2, 3, 4, 5, 6, 7, 8):
+                    frame.info["exif"] = im.info.get("exif", b"")
+                    frame = ImageOps.exif_transpose(frame)
+                if max_dim and max(frame.width, frame.height) > max_dim:
+                    frame.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+                frame_bytes = frame.width * frame.height * 4
+                if total_bytes + frame_bytes > max_bytes and len(frames) >= 2:
+                    break
+                total_bytes += frame_bytes
+                frames.append((frame, delay))
             return frames if len(frames) > 1 else None
     except Exception:
         return None
@@ -1048,7 +1093,13 @@ def set_desktop_wallpaper(path, pil_image=None):
     if ext not in (".jpg", ".jpeg", ".png", ".webp"):
         bg_dir = os.path.expanduser("~/.local/share/backgrounds")
         os.makedirs(bg_dir, exist_ok=True)
-        target_path = os.path.join(bg_dir, "sadeem-gallery-wallpaper.jpg")
+        for old_name in os.listdir(bg_dir):
+            if old_name.startswith("sadeem-gallery-wallpaper") and old_name.endswith(".jpg"):
+                try:
+                    os.unlink(os.path.join(bg_dir, old_name))
+                except OSError:
+                    pass
+        target_path = os.path.join(bg_dir, f"sadeem-gallery-wallpaper-{uuid.uuid4().hex[:8]}.jpg")
         img = pil_image if pil_image is not None else load_full_image(path)
         img.convert("RGB").save(target_path, format="JPEG", quality=94)
 

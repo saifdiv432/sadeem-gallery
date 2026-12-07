@@ -27,6 +27,7 @@ class ImageCanvas(Gtk.DrawingArea):
         self.set_focusable(True)
         self.set_draw_func(self._on_draw)
         self.connect("resize", lambda *_a: self._emit_zoom())
+        self.connect("unrealize", self._on_unrealize)
 
         self.on_zoom_changed = on_zoom_changed
         self.on_stroke_finished = on_stroke_finished
@@ -98,6 +99,10 @@ class ImageCanvas(Gtk.DrawingArea):
     # -------------------------------------------------------------------------
     # Public Image / Animation API
     # -------------------------------------------------------------------------
+    def _on_unrealize(self, *_args):
+        """Stop animation timer and release surfaces when widget is unrealized."""
+        self.stop_animation()
+
     def stop_animation(self):
         if self._anim_timer is not None:
             try:

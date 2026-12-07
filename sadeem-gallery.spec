@@ -1,5 +1,5 @@
 Name:           sadeem-gallery
-Version:        %{?pkg_version}%{!?pkg_version:1.0.1}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.2}
 Release:        1
 Summary:        Sadeem Gallery — Fast GTK4 + Libadwaita Media Gallery & Photo Editor
 License:        GPL-3.0-or-later
@@ -48,7 +48,7 @@ install -m 0644 usr/share/sadeem-gallery/*.py %{buildroot}%{_datadir}/sadeem-gal
 %{_datadir}/sadeem-gallery/
 
 %changelog
-* Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.1-1
+* Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.2-1
 - Wave 4 fixes: atomic EXIF save, SVG/GIF/HEIC/AVIF overwrite guard, video thumbnail seek/tmp fixes, IM6/brackets handling, undo history & stroke transform fixes
 
 * Sun Nov 29 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.0-1

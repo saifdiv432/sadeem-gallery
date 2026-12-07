@@ -5,6 +5,7 @@ Localization and internationalization for Sadeem Gallery (معرض سديم).
 Supports 10 system languages: ar, en, fr, es, de, tr, ru, pt, it, zh.
 """
 
+import locale
 import os
 
 SUPPORTED_LANGUAGES = ("ar", "en", "fr", "es", "de", "tr", "ru", "pt", "it", "zh")
@@ -17,6 +18,14 @@ def detect_lang():
             code = val.split(":")[0].split(".")[0].split("_")[0].split("@")[0].lower()
             if code in SUPPORTED_LANGUAGES:
                 return code
+    try:
+        loc = locale.getlocale()[0]
+        if loc:
+            code = loc.split("_")[0].split(".")[0].lower()
+            if code in SUPPORTED_LANGUAGES:
+                return code
+    except Exception:
+        pass
     return "ar"
 
 

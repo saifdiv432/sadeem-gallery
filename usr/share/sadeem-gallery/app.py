@@ -14,10 +14,11 @@ import sys
 import threading
 
 import gi
+from PIL import Image
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
@@ -412,6 +413,10 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self.active_rail_section = "crop"
         self.base_image = None
         self.preview_image = None
+        self._preview_scale = 1.0
+        self._preview_cache_src = None
+        self._preview_cache_proxy = None
+        self._preview_cache_scale = 1.0
         self.adjustments = editor.default_adjustments()
         self.strokes = []
         self.straighten_angle = 0.0
@@ -444,6 +449,8 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             self._slider_undo_timer_id = None
         self._stop_slideshow()
         self.canvas.stop_animation()
+        self._preview_cache_src = None
+        self._preview_cache_proxy = None
         self.thumb_pool.shutdown(wait=False, cancel_futures=True)
 
     def force_close_window(self):
@@ -1118,6 +1125,12 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
     def _open_folders_dialog(self):
         """Manage scanned gallery folders using a clean Libadwaita dialog."""
+        if getattr(self, "_folders_dialog_open", False):
+            return
+        if hasattr(self, "get_visible_dialog") and self.get_visible_dialog() is not None:
+            return
+        self._folders_dialog_open = True
+
         toolbar = Adw.ToolbarView()
         hbar = Adw.HeaderBar()
         toolbar.add_top_bar(hbar)
@@ -1232,9 +1245,16 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         _populate()
 
         if use_adw_dialog:
+            def _on_folders_closed(*_a):
+                self._folders_dialog_open = False
+            dlg.connect("closed", _on_folders_closed)
             dlg.set_child(toolbar)
             dlg.present(self)
         else:
+            def _on_folders_win_close(*_a):
+                self._folders_dialog_open = False
+                return False
+            dlg.connect("close-request", _on_folders_win_close)
             dlg.set_content(toolbar)
             dlg.present()
 
@@ -1470,6 +1490,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self.lbl_viewer_meta.add_css_class("dim-label")
         self.lbl_viewer_meta.set_hexpand(True)
         self.lbl_viewer_meta.set_halign(Gtk.Align.START)
+        self.lbl_viewer_meta.set_ellipsize(Pango.EllipsizeMode.END)
         bottom_bar.append(self.lbl_viewer_meta)
 
         # Single compact linked zoom group: [ - | 69% (toggle 100%/Fit) | + | Fit ]
@@ -1935,6 +1956,9 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self._set_edit_mode(False)
         self.base_image = None
         self.preview_image = None
+        self._preview_cache_src = None
+        self._preview_cache_proxy = None
+        self._preview_scale = 1.0
         self._reset_slider_undo_session()
         self.history.clear()
         self.strokes = []
@@ -2300,22 +2324,91 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self._update_bottom_meta()
         self._update_undo_redo_buttons()
 
+    EDITOR_PREVIEW_MAX_DIM = 1600
+
+    def _get_editor_preview_base(self):
+        """
+        Return (preview_base_pil, scale_ratio) with longest side capped at 1600px.
+        Cached against current self.base_image instance for fluid 24MP-48MP slider drags.
+        """
+        img = self.base_image
+        if img is None:
+            return None, 1.0
+        w, h = img.size
+        longest = max(w, h)
+        if longest <= self.EDITOR_PREVIEW_MAX_DIM:
+            self._preview_cache_src = img
+            self._preview_cache_proxy = img
+            self._preview_cache_scale = 1.0
+            return img, 1.0
+        if getattr(self, "_preview_cache_src", None) is img and getattr(self, "_preview_cache_proxy", None) is not None:
+            return self._preview_cache_proxy, self._preview_cache_scale
+        scale = float(self.EDITOR_PREVIEW_MAX_DIM) / float(longest)
+        pw = max(1, int(round(w * scale)))
+        ph = max(1, int(round(h * scale)))
+        proxy = img.resize((pw, ph), Image.Resampling.BILINEAR)
+        if "exif" in img.info:
+            proxy.info["exif"] = img.info["exif"]
+        ratio = pw / float(w)
+        self._preview_cache_src = img
+        self._preview_cache_proxy = proxy
+        self._preview_cache_scale = ratio
+        return proxy, ratio
+
+    def _sync_canvas_strokes(self):
+        if self.base_image is None:
+            self.canvas.set_strokes([])
+            return
+        preview_base, scale = self._get_editor_preview_base()
+        self._preview_scale = scale
+        if abs(scale - 1.0) > 1e-6:
+            scaled = editor.transform_strokes_resize(
+                self.strokes,
+                self.base_image.width,
+                self.base_image.height,
+                preview_base.width,
+                preview_base.height,
+            )
+            self.canvas.set_strokes(scaled)
+        else:
+            self.canvas.set_strokes(self.strokes)
+
+    def _scale_stroke_to_full_res(self, stroke):
+        s = getattr(self, "_preview_scale", 1.0)
+        if abs(s - 1.0) <= 1e-6 or s <= 0:
+            return stroke
+        inv = 1.0 / s
+        return editor._map_strokes([stroke], lambda x, y: (x * inv, y * inv), width_scale=inv)[0]
+
     def _refresh_editor_preview(self):
         if self.base_image is None:
             return
+        preview_base, scale = self._get_editor_preview_base()
+        self._preview_scale = scale
+        if abs(scale - 1.0) > 1e-6:
+            scaled_strokes = editor.transform_strokes_resize(
+                self.strokes,
+                self.base_image.width,
+                self.base_image.height,
+                preview_base.width,
+                preview_base.height,
+            )
+        else:
+            scaled_strokes = self.strokes
+
         if abs(self.straighten_angle) >= 0.05:
             # Match composite_full_image order (adjustments -> blur -> vector strokes -> straighten)
             self.preview_image = editor.composite_full_image(
-                self.base_image, self.adjustments, self.strokes, self.straighten_angle
+                preview_base, self.adjustments, scaled_strokes, self.straighten_angle
             )
             self.canvas.set_strokes([])
         else:
-            img = editor.apply_adjustments_and_filter(self.base_image, self.adjustments)
-            for st in self.strokes:
+            img = editor.apply_adjustments_and_filter(preview_base, self.adjustments)
+            for st in scaled_strokes:
                 if st.get("tool") == "blur":
                     img = editor.apply_blur_stroke_to_pil(img, st)
             self.preview_image = img
-            self.canvas.set_strokes(self.strokes)
+            self.canvas.set_strokes(scaled_strokes)
         self.canvas.set_pil_image(self.preview_image, reset_view=False)
 
     # --- 1. Crop Handlers ---
@@ -2335,7 +2428,12 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
     def _apply_crop(self):
         if self.base_image is None or not self.canvas.crop_active or not self.canvas.crop_rect:
             return
-        rect = tuple(self.canvas.crop_rect)
+        rx, ry, rw, rh = tuple(self.canvas.crop_rect)
+        s = getattr(self, "_preview_scale", 1.0) or 1.0
+        if abs(s - 1.0) > 1e-6:
+            rect = (rx / s, ry / s, rw / s, rh / s)
+        else:
+            rect = (rx, ry, rw, rh)
         self._push_history()
         self._bake_pending_straighten()
         old_w, old_h = self.base_image.size
@@ -2463,13 +2561,15 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self.lbl_thick_val.set_text(f"{val} px")
 
     def _on_canvas_stroke_finished(self, stroke):
+        had_straighten = abs(self.straighten_angle) >= 0.05
+        full_stroke = self._scale_stroke_to_full_res(stroke)
         self._push_history()
         self._bake_pending_straighten()
-        self.strokes.append(stroke)
-        if stroke.get("tool") == "blur":
+        self.strokes.append(full_stroke)
+        if had_straighten or full_stroke.get("tool") == "blur":
             self._refresh_editor_preview()
         else:
-            self.canvas.set_strokes(self.strokes)
+            self._sync_canvas_strokes()
         self._update_undo_redo_buttons()
 
     def _on_canvas_text_click(self, ix, iy):
@@ -2527,9 +2627,8 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             txt = entry.get_text().strip()
             dlg.close()
             if txt:
-                self._push_history()
-                self._bake_pending_straighten()
-                self.strokes.append({
+                had_straighten = abs(self.straighten_angle) >= 0.05
+                full_text_stroke = self._scale_stroke_to_full_res({
                     "tool": "text",
                     "text": txt,
                     "color": self.canvas.markup_color,
@@ -2537,7 +2636,13 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
                     "x1": ix,
                     "y1": iy,
                 })
-                self.canvas.set_strokes(self.strokes)
+                self._push_history()
+                self._bake_pending_straighten()
+                self.strokes.append(full_text_stroke)
+                if had_straighten:
+                    self._refresh_editor_preview()
+                else:
+                    self._sync_canvas_strokes()
                 self._update_undo_redo_buttons()
 
         def _on_dlg_key(_c, keyval, _kc, _st):
@@ -2650,6 +2755,10 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             saved_path = editor.save_pil_image(final_img, dest, fmt=fmt_name)
             self._toast(t("toast_saved", name=os.path.basename(saved_path)))
             self.all_gallery_items = []
+            if self.current_path and os.path.realpath(saved_path) == os.path.realpath(self.current_path):
+                self.current_exif = media.extract_exif_info(saved_path, pil_image=final_img)
+                self._populate_exif_views(self.current_exif)
+                self._update_bottom_meta()
             if close_after_save:
                 self._discard_all_edits()
                 self._force_closing = True
@@ -2827,6 +2936,8 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
                 self._reset_slider_undo_session()
                 self.current_path = saved_path
                 self.base_image = final_img
+                self._preview_cache_src = None
+                self._preview_cache_proxy = None
                 self.strokes = []
                 self.adjustments = editor.default_adjustments()
                 self._set_straighten_value(0.0)
@@ -2834,6 +2945,9 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
                 self.history.clear()
                 self._update_undo_redo_buttons()
                 self._refresh_editor_preview()
+                self.current_exif = media.extract_exif_info(saved_path, pil_image=final_img)
+                self._populate_exif_views(self.current_exif)
+                self._update_bottom_meta()
                 self.all_gallery_items = []
                 self._toast(t("toast_saved", name=os.path.basename(saved_path)))
             except Exception as exc:
