@@ -12,21 +12,24 @@ SUPPORTED_LANGUAGES = ("ar", "en", "fr", "es", "de", "tr", "ru", "pt", "it", "zh
 
 
 def detect_lang():
+    saw_env = False
     for var in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
         val = os.environ.get(var, "")
         if val:
+            saw_env = True
             code = val.split(":")[0].split(".")[0].split("_")[0].split("@")[0].lower()
             if code in SUPPORTED_LANGUAGES:
                 return code
     try:
         loc = locale.getlocale()[0]
         if loc:
+            saw_env = True
             code = loc.split("_")[0].split(".")[0].lower()
             if code in SUPPORTED_LANGUAGES:
                 return code
     except Exception:
         pass
-    return "ar"
+    return "en" if saw_env else "ar"
 
 
 LANG = detect_lang()

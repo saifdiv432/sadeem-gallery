@@ -655,6 +655,49 @@ def _unique_png_copy_path(orig_path):
         idx += 1
 
 
+def sanitize_exif_for_save(raw_exif, size=None):
+    """Preserve safe camera EXIF metadata while stripping embedded IFD1 preview thumbnails
+    and resetting Orientation/dimensions so blurred or cropped images never leak the original."""
+    if not raw_exif:
+        return None
+    try:
+        exif = Image.Exif()
+        exif.load(raw_exif)
+        clean = Image.Exif()
+        for tag, val in exif.items():
+            # Strip Orientation (reset below) and any IFD0 thumbnail/sub-IFD pointer tags
+            if tag in (0x0112, 0x0201, 0x0202, 0x8769, 0x8825, 0xA005):
+                continue
+            clean[tag] = val
+        # Pixels are already exif-transposed before editing/saving
+        clean[0x0112] = 1
+        try:
+            exif_ifd = exif.get_ifd(0x8769)
+            if exif_ifd:
+                sub = dict(exif_ifd)
+                # Remove MakerNote (0x927C) which some cameras use to embed full preview JPEGs
+                sub.pop(0x927C, None)
+                if size and len(size) == 2:
+                    if 0xA002 in sub:
+                        sub[0xA002] = int(size[0])
+                    if 0xA003 in sub:
+                        sub[0xA003] = int(size[1])
+                if sub:
+                    clean[0x8769] = sub
+        except Exception:
+            pass
+        try:
+            gps_ifd = exif.get_ifd(0x8825)
+            if gps_ifd:
+                clean[0x8825] = dict(gps_ifd)
+        except Exception:
+            pass
+        return clean.tobytes()
+    except Exception:
+        # Never fall back to raw unparsed EXIF bytes because they may embed an unredacted thumbnail
+        return None
+
+
 def save_pil_image(pil_img, dest_path, fmt=None, quality=92, exif_bytes=None):
     """Save PIL Image atomically in PNG/JPEG/WebP/TIFF/BMP/GIF, preserving EXIF and preventing format corruption."""
     target_path = dest_path
@@ -686,10 +729,11 @@ def save_pil_image(pil_img, dest_path, fmt=None, quality=92, exif_bytes=None):
     os.makedirs(dest_dir, exist_ok=True)
 
     raw_exif = exif_bytes if exif_bytes is not None else pil_img.info.get("exif")
+    safe_exif = sanitize_exif_for_save(raw_exif, size=pil_img.size)
     icc_profile = pil_img.info.get("icc_profile")
     save_kwargs = {}
-    if raw_exif and fmt in EXIF_SUPPORTED_FORMATS:
-        save_kwargs["exif"] = raw_exif
+    if safe_exif and fmt in EXIF_SUPPORTED_FORMATS:
+        save_kwargs["exif"] = safe_exif
     if icc_profile and fmt in ("JPEG", "PNG", "WEBP", "TIFF"):
         save_kwargs["icc_profile"] = icc_profile
 

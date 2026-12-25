@@ -176,6 +176,19 @@ def save_settings(settings):
                 pass
 
 
+def get_default_videos_dir():
+    try:
+        vid_dir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_VIDEOS)
+        if vid_dir and os.path.isdir(vid_dir):
+            return vid_dir
+    except Exception:
+        pass
+    for candidate in (os.path.expanduser("~/Videos"), os.path.expanduser("~/الفيديوهات")):
+        if os.path.isdir(candidate):
+            return candidate
+    return os.path.expanduser("~/Videos")
+
+
 def get_scan_directories(settings=None):
     if settings is None:
         settings = load_settings()
@@ -183,6 +196,12 @@ def get_scan_directories(settings=None):
     default_dir = get_default_pictures_dir()
     if default_dir and os.path.isdir(default_dir):
         dirs.append(os.path.abspath(default_dir))
+    if settings.get("include_videos", True):
+        default_vid = get_default_videos_dir()
+        if default_vid and os.path.isdir(default_vid):
+            av = os.path.abspath(default_vid)
+            if av not in dirs:
+                dirs.append(av)
     for folder in settings.get("extra_folders", []):
         ap = os.path.abspath(os.path.expanduser(folder))
         if os.path.isdir(ap) and ap not in dirs:

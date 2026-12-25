@@ -490,11 +490,53 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         )
 
     def _on_close_request(self, *_args):
-        if self.edit_mode and self._has_edits() and not getattr(self, "_force_closing", False):
+        if self._has_edits() and not getattr(self, "_force_closing", False):
             self._prompt_close_unsaved_edits()
             return True
         self._cleanup_before_close()
         return False
+
+    def _confirm_unsaved_then(self, on_continue):
+        """Prompt user before discarding unsaved image edits on navigation, exit edit, or gallery return."""
+        if not self._has_edits():
+            on_continue()
+            return
+
+        def _on_resp(resp):
+            if resp == "save":
+                self._save_copy()
+                if not self._has_edits():
+                    on_continue()
+            elif resp == "discard":
+                self._reset_edits_state()
+                on_continue()
+
+        responses = [
+            ("cancel", t("btn_cancel"), None),
+            ("discard", t("btn_discard"), Adw.ResponseAppearance.DESTRUCTIVE),
+            ("save", t("btn_save_copy"), Adw.ResponseAppearance.SUGGESTED),
+        ]
+        self._present_alert(
+            t("discard_title"),
+            t("close_unsaved_body"),
+            responses,
+            _on_resp,
+        )
+
+    def _reset_edits_state(self):
+        """Discard in-memory unsaved edits cleanly."""
+        if hasattr(self, "edits") and isinstance(self.edits, dict):
+            self.edits = editor.default_edits()
+        if hasattr(self, "strokes"):
+            self.strokes = []
+        if hasattr(self, "undo_stack"):
+            self.undo_stack.clear()
+        if hasattr(self, "redo_stack"):
+            self.redo_stack.clear()
+        self.base_dirty = False
+
+    def _on_done_edit_clicked(self, *_args):
+        self._confirm_unsaved_then(lambda: self._set_edit_mode(False))
 
     def _clear_box(self, box):
         child = box.get_first_child()
@@ -836,6 +878,12 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         return tv
 
     def open_gallery_mode(self):
+        if self._has_edits():
+            self._confirm_unsaved_then(self._open_gallery_mode_confirmed)
+            return
+        self._open_gallery_mode_confirmed()
+
+    def _open_gallery_mode_confirmed(self):
         self._stop_slideshow()
         self.canvas.stop_animation()
         self._set_edit_mode(False)
@@ -1298,7 +1346,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
         self.btn_done_edit = Gtk.Button(label=t("btn_done_edit"))
         self.btn_done_edit.add_css_class("sadeem-btn-compact")
-        self.btn_done_edit.connect("clicked", lambda _b: self._set_edit_mode(False))
+        self.btn_done_edit.connect("clicked", self._on_done_edit_clicked)
         self.edit_start_box.append(self.btn_done_edit)
 
         ur_linked = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
@@ -1919,6 +1967,14 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
     def _navigate_viewer(self, delta):
         if not self.viewer_items or self.edit_mode:
+            return
+        if self._has_edits():
+            self._confirm_unsaved_then(lambda: self._navigate_viewer_confirmed(delta))
+            return
+        self._navigate_viewer_confirmed(delta)
+
+    def _navigate_viewer_confirmed(self, delta):
+        if not self.viewer_items:
             return
         self.viewer_index = (self.viewer_index + delta) % len(self.viewer_items)
         self._load_viewer_index(self.viewer_index)
@@ -2751,20 +2807,44 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             self._toast(t("toast_copy_err", err=str(exc)))
 
     def _save_copy_to_path(self, final_img, dest, fmt_name, close_after_save=False):
-        try:
-            saved_path = editor.save_pil_image(final_img, dest, fmt=fmt_name)
-            self._toast(t("toast_saved", name=os.path.basename(saved_path)))
-            self.all_gallery_items = []
-            if self.current_path and os.path.realpath(saved_path) == os.path.realpath(self.current_path):
-                self.current_exif = media.extract_exif_info(saved_path, pil_image=final_img)
-                self._populate_exif_views(self.current_exif)
-                self._update_bottom_meta()
-            if close_after_save:
-                self._discard_all_edits()
-                self._force_closing = True
-                self.close()
-        except Exception as exc:
-            self._toast(t("toast_save_err", err=str(exc)))
+        if getattr(self, "_is_saving", False):
+            return
+        self._is_saving = True
+        cur_path_snap = self.current_path
+
+        def _worker():
+            saved_path = None
+            err = None
+            new_exif = None
+            try:
+                saved_path = editor.save_pil_image(final_img, dest, fmt=fmt_name)
+                if cur_path_snap and os.path.realpath(saved_path) == os.path.realpath(cur_path_snap):
+                    new_exif = media.extract_exif_info(saved_path, pil_image=final_img)
+            except Exception as exc:
+                err = exc
+
+            def _done():
+                self._is_saving = False
+                if getattr(self, "_destroyed", False):
+                    return False
+                if err is not None:
+                    self._toast(t("toast_save_err", err=str(err)))
+                    return False
+                self._toast(t("toast_saved", name=os.path.basename(saved_path)))
+                self.all_gallery_items = []
+                if new_exif is not None and self.current_path and os.path.realpath(saved_path) == os.path.realpath(self.current_path):
+                    self.current_exif = new_exif
+                    self._populate_exif_views(self.current_exif)
+                    self._update_bottom_meta()
+                if close_after_save:
+                    self._discard_all_edits()
+                    self._force_closing = True
+                    self.close()
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _open_save_copy_dialog(self, close_after_save=False):
         final_img = self._build_final_edited_image()
@@ -2926,32 +3006,60 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         ]
 
         def _on_resp(rid):
-            if rid != "overwrite":
+            if rid != "overwrite" or getattr(self, "_is_saving", False):
                 return
-            final_img = self._build_final_edited_image()
-            if final_img is None:
-                return
-            try:
-                saved_path = editor.save_pil_image(final_img, self.current_path)
-                self._reset_slider_undo_session()
-                self.current_path = saved_path
-                self.base_image = final_img
-                self._preview_cache_src = None
-                self._preview_cache_proxy = None
-                self.strokes = []
-                self.adjustments = editor.default_adjustments()
-                self._set_straighten_value(0.0)
-                self._sync_adjustment_widgets()
-                self.history.clear()
-                self._update_undo_redo_buttons()
-                self._refresh_editor_preview()
-                self.current_exif = media.extract_exif_info(saved_path, pil_image=final_img)
-                self._populate_exif_views(self.current_exif)
-                self._update_bottom_meta()
-                self.all_gallery_items = []
-                self._toast(t("toast_saved", name=os.path.basename(saved_path)))
-            except Exception as exc:
-                self._toast(t("toast_save_err", err=str(exc)))
+            self._is_saving = True
+            base_snap = self.base_image.copy() if self.base_image is not None else None
+            adj_snap = dict(self.adjustments)
+            strokes_snap = [dict(s) for s in self.strokes]
+            angle_snap = float(self.straighten_angle)
+            target_path = self.current_path
+
+            def _worker():
+                final_img = None
+                saved_path = None
+                new_exif = None
+                err = None
+                try:
+                    if base_snap is None:
+                        return
+                    final_img = editor.composite_full_image(base_snap, adj_snap, strokes_snap, angle_snap)
+                    saved_path = editor.save_pil_image(final_img, target_path)
+                    new_exif = media.extract_exif_info(saved_path, pil_image=final_img)
+                except Exception as exc:
+                    err = exc
+
+                def _done():
+                    self._is_saving = False
+                    if getattr(self, "_destroyed", False):
+                        return False
+                    if err is not None:
+                        self._toast(t("toast_save_err", err=str(err)))
+                        return False
+                    if final_img is None or not saved_path:
+                        return False
+                    self._reset_slider_undo_session()
+                    self.current_path = saved_path
+                    self.base_image = final_img
+                    self._preview_cache_src = None
+                    self._preview_cache_proxy = None
+                    self.strokes = []
+                    self.adjustments = editor.default_adjustments()
+                    self._set_straighten_value(0.0)
+                    self._sync_adjustment_widgets()
+                    self.history.clear()
+                    self._update_undo_redo_buttons()
+                    self._refresh_editor_preview()
+                    self.current_exif = new_exif or {}
+                    self._populate_exif_views(self.current_exif)
+                    self._update_bottom_meta()
+                    self.all_gallery_items = []
+                    self._toast(t("toast_saved", name=os.path.basename(saved_path)))
+                    return False
+
+                GLib.idle_add(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         self._present_alert(t("overwrite_title"), t("overwrite_body", name=fname), responses, _on_resp)
 

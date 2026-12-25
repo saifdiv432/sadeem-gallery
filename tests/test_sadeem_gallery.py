@@ -395,6 +395,53 @@ class TestWave4GalleryFixes(unittest.TestCase):
             leftover = [fn for fn in os.listdir(d) if ".sadeem-save-" in fn]
             self.assertEqual(leftover, [])
 
+    def test_save_strips_embedded_ifd1_exif_thumbnail_privacy_leak(self):
+        import io
+        import struct
+        with tempfile.TemporaryDirectory(prefix="sadeem_exif_priv_") as d:
+            # Build a JPEG EXIF blob containing both IFD0 camera metadata AND an IFD1 JPEG thumbnail
+            orig = Image.new("RGB", (120, 80), (220, 30, 30))
+            thumb_buf = io.BytesIO()
+            orig.resize((32, 20)).save(thumb_buf, format="JPEG")
+            thumb_bytes = thumb_buf.getvalue()
+
+            # TIFF LE: IFD0 (Make="SadeemCam", Orientation=6) -> IFD1 (JPEGInterchangeFormat + Length)
+            make_val = b"SadeemCam\x00"
+            ifd0_offset = 8
+            # IFD0: 2 entries => 2 + 24 + 4 = 30 bytes -> ends at 38
+            make_offset = 38
+            ifd1_offset = make_offset + len(make_val)
+            # IFD1: 2 entries => 2 + 24 + 4 = 30 bytes
+            thumb_offset = ifd1_offset + 30
+            tiff = bytearray(b"II" + struct.pack("<HI", 42, ifd0_offset))
+            tiff += struct.pack("<H", 2)
+            tiff += struct.pack("<HHII", 0x010F, 2, len(make_val), make_offset)  # Make
+            tiff += struct.pack("<HHII", 0x0112, 3, 1, 6)  # Orientation=6
+            tiff += struct.pack("<I", ifd1_offset)
+            tiff += make_val
+            tiff += struct.pack("<H", 2)
+            tiff += struct.pack("<HHII", 0x0201, 4, 1, thumb_offset)
+            tiff += struct.pack("<HHII", 0x0202, 4, 1, len(thumb_bytes))
+            tiff += struct.pack("<I", 0)
+            tiff += thumb_bytes
+            exif_blob = b"Exif\x00\x00" + bytes(tiff)
+
+            redacted = Image.new("RGBA", (60, 40), (0, 0, 0, 255))
+            redacted.info["exif"] = exif_blob
+            dest = os.path.join(d, "redacted.jpg")
+            editor.save_pil_image(redacted, dest)
+
+            with open(dest, "rb") as f:
+                saved_bytes = f.read()
+            # Original unredacted IFD1 thumbnail bytes MUST be completely stripped
+            self.assertNotIn(thumb_bytes, saved_bytes)
+            # Safe camera metadata must remain and Orientation must be reset to 1
+            with Image.open(dest) as reopened:
+                rex = reopened.getexif()
+                self.assertEqual(rex.get(0x010F), "SadeemCam")
+                self.assertEqual(rex.get(0x0112), 1)
+                self.assertEqual(dict(rex.get_ifd(0x0001)), {})
+
     def test_prevent_overwriting_svg_animated_gif_heic_avif(self):
         with tempfile.TemporaryDirectory(prefix="sadeem_w4_fmt_") as d:
             edited = Image.new("RGBA", (24, 24), (255, 0, 128, 255))

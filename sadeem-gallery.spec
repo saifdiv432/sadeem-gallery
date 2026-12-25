@@ -1,5 +1,5 @@
 Name:           sadeem-gallery
-Version:        %{?pkg_version}%{!?pkg_version:1.0.2}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.3}
 Release:        1
 Summary:        Sadeem Gallery — Fast GTK4 + Libadwaita Media Gallery & Photo Editor
 License:        GPL-3.0-or-later
@@ -15,6 +15,11 @@ Requires:       gdk-pixbuf2
 Requires:       python3-cairo
 Requires:       python3-pillow
 Requires:       hicolor-icon-theme
+Recommends:     ImageMagick
+Recommends:     libheif
+Recommends:     libavif
+Recommends:     libjxl
+Recommends:     LibRaw
 Recommends:     (ffmpeg or ffmpeg-free)
 Recommends:     sadeem-video
 Recommends:     sadeem-video-editor
