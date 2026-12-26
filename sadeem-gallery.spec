@@ -1,5 +1,5 @@
 Name:           sadeem-gallery
-Version:        %{?pkg_version}%{!?pkg_version:1.0.3}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.4}
 Release:        1
 Summary:        Sadeem Gallery — Fast GTK4 + Libadwaita Media Gallery & Photo Editor
 License:        GPL-3.0-or-later

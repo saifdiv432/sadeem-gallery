@@ -190,16 +190,62 @@ class TestGalleryArchitectureAndEditor(unittest.TestCase):
         self.assertIsNotNone(snap_redo)
         self.assertIs(snap_redo[0], base2)
 
-        # Verify all 10 locales have parity, no dead keys, and clean Arabic viewer_counter & plurals
+        # Verify all 18 locales have parity, MONTHS, placeholders, RTL detection, no dead keys, and clean Arabic plurals
+        expected_langs = (
+            "en", "ar", "fr", "es", "de", "tr", "ru", "pt", "it", "zh",
+            "hi", "ur", "ms", "id", "fa", "ps", "uz", "tk",
+        )
+        self.assertEqual(gallery_i18n.SUPPORTED_LANGUAGES, expected_langs)
+        self.assertEqual(set(gallery_i18n.STRINGS.keys()), set(expected_langs))
+        self.assertEqual(set(gallery_i18n.MONTHS.keys()), set(expected_langs))
+
         en_keys = set(gallery_i18n.STRINGS["en"].keys())
         self.assertNotIn("vtab_trim", en_keys)
         self.assertNotIn("cat_all", en_keys)
         self.assertNotIn("\u200e", gallery_i18n.STRINGS["ar"]["viewer_counter"])
 
         for lang in gallery_i18n.SUPPORTED_LANGUAGES:
+            self.assertEqual(len(gallery_i18n.MONTHS[lang]), 13, f"MONTHS length mismatch in {lang}")
             self.assertEqual(set(gallery_i18n.STRINGS[lang].keys()), en_keys, f"Key mismatch in {lang}")
             for k in en_keys:
                 self.assertTrue(bool(str(gallery_i18n.STRINGS[lang][k]).strip()), f"Empty {k} in {lang}")
+            # Verify placeholders format cleanly
+            table = gallery_i18n.STRINGS[lang]
+            self.assertTrue(table["gallery_count"].format(count=5))
+            self.assertTrue(table["overwrite_body"].format(name="a.png"))
+            self.assertTrue(table["toast_resize_applied"].format(w=800, h=600))
+            self.assertTrue(table["toast_saved"].format(name="a.png"))
+            self.assertTrue(table["toast_trashed"].format(name="a.png"))
+            self.assertTrue(table["trash_confirm_body"].format(name="a.png"))
+            self.assertTrue(table["viewer_counter"].format(cur=1, total=10))
+            self.assertTrue(table["confirm_overwrite_body"].format(name="a.png"))
+            for err_k in ("toast_copy_err", "toast_files_err", "toast_save_err", "toast_trash_err", "viewer_load_err", "wallpaper_set_err"):
+                self.assertTrue(table[err_k].format(err="boom"))
+
+        for env_val, expected in (
+            ("prs_AF.UTF-8", "fa"),
+            ("fa_AF.UTF-8", "fa"),
+            ("ps_AF.UTF-8", "ps"),
+            ("hi_IN.UTF-8", "hi"),
+            ("ur_PK.UTF-8", "ur"),
+            ("ms_MY.UTF-8", "ms"),
+            ("id_ID.UTF-8", "id"),
+            ("uz_UZ.UTF-8", "uz"),
+            ("tk_TM.UTF-8", "tk"),
+            ("ja_JP.UTF-8", "en"),
+        ):
+            with mock.patch.dict(os.environ, {"LANG": env_val}, clear=True), \
+                 mock.patch("i18n.locale.getlocale", return_value=(None, None)):
+                self.assertEqual(gallery_i18n.detect_lang(), expected, f"Failed for {env_val}")
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("i18n.locale.getlocale", return_value=(None, None)):
+            self.assertEqual(gallery_i18n.detect_lang(), "en")
+
+        for rtl_code in ("ar", "ur", "fa", "ps", "he", "prs", "fa_AF"):
+            self.assertTrue(gallery_i18n.is_rtl(rtl_code), f"{rtl_code} must be RTL")
+        for ltr_code in ("en", "fr", "hi", "ms", "id", "uz", "tk"):
+            self.assertFalse(gallery_i18n.is_rtl(ltr_code), f"{ltr_code} must be LTR")
 
         orig_lang = gallery_i18n.LANG
         try:

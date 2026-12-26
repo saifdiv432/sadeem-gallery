@@ -690,10 +690,10 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
                 self._confirm_trash_current()
                 return True
             if keyval == Gdk.KEY_Right:
-                self._navigate_viewer(-1 if i18n.LANG == "ar" else 1)
+                self._navigate_viewer(-1 if i18n.is_rtl() else 1)
                 return True
             if keyval == Gdk.KEY_Left:
-                self._navigate_viewer(1 if i18n.LANG == "ar" else -1)
+                self._navigate_viewer(1 if i18n.is_rtl() else -1)
                 return True
             if keyval in (Gdk.KEY_F5, Gdk.KEY_space):
                 self._toggle_slideshow()
@@ -3073,7 +3073,7 @@ class SadeemGalleryApp(Adw.Application):
 
     def do_startup(self):
         Adw.Application.do_startup(self)
-        if i18n.LANG == "ar":
+        if i18n.is_rtl():
             Gtk.Widget.set_default_direction(Gtk.TextDirection.RTL)
         else:
             Gtk.Widget.set_default_direction(Gtk.TextDirection.LTR)
