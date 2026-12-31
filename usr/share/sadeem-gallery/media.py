@@ -779,6 +779,8 @@ def get_or_create_thumbnail(item):
         try:
             with Image.open(path) as im:
                 im.seek(0)
+                if getattr(im, "format", None) == "JPEG":
+                    im.draft("RGB", (THUMB_SIZE * 2, THUMB_SIZE * 2))
                 im = ImageOps.exif_transpose(im)
                 if im.mode not in ("RGB", "RGBA"):
                     im = im.convert("RGBA")

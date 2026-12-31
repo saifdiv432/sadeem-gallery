@@ -163,7 +163,8 @@ SADEEM_CSS = """
 .sadeem-btn:active {
     background-color: alpha(@window_fg_color, 0.20);
 }
-.sadeem-btn-compact {
+button.sadeem-btn-compact,
+menubutton.sadeem-btn-compact > button {
     background-color: alpha(@window_fg_color, 0.08);
     background-image: none;
     color: @window_fg_color;
@@ -174,7 +175,8 @@ SADEEM_CSS = """
     font-size: 12px;
     font-weight: 500;
 }
-.sadeem-btn-compact:hover {
+button.sadeem-btn-compact:hover,
+menubutton.sadeem-btn-compact > button:hover {
     background-color: alpha(@window_fg_color, 0.14);
 }
 .sadeem-btn-active {
