@@ -31,6 +31,11 @@ import media
 
 t = i18n.t
 APP_ID = "org.sadeem.Gallery"
+APP_VERSION = "1.0.6"
+
+
+def _isolate_ltr(text: str) -> str:
+    return f"\u2066{text}\u2069"
 
 
 def _find_exec_binary(name):
@@ -787,7 +792,16 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self.btn_search_toggle.set_tooltip_text(t("btn_search"))
         hb.pack_start(self.btn_search_toggle)
 
-        # End side: Manage Folders + Refresh (standard Libadwaita header icon buttons)
+        # End side: Primary Menu + Manage Folders + Refresh (standard Libadwaita header icon buttons)
+        menu_model = Gio.Menu()
+        menu_model.append(t("menu_shortcuts"), "app.shortcuts")
+        menu_model.append(t("menu_about"), "app.about")
+        menu_model.append(t("menu_quit"), "app.quit")
+        btn_menu = Gtk.MenuButton()
+        btn_menu.set_icon_name(safe_icon(["open-menu-symbolic", "view-more-symbolic"]))
+        btn_menu.set_menu_model(menu_model)
+        hb.pack_end(btn_menu)
+
         btn_folders = Gtk.Button()
         btn_folders.set_icon_name(safe_icon(["folder-open-symbolic", "folder-symbolic"]))
         btn_folders.set_tooltip_text(t("btn_folders"))
@@ -836,26 +850,26 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         load_box.append(l_lbl)
         self.gallery_stack.add_named(load_box, "loading")
 
-        # Empty state
+        # Empty state (distinguishes empty library vs empty search/filter)
         empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         empty_box.set_valign(Gtk.Align.CENTER)
         empty_box.set_halign(Gtk.Align.CENTER)
         e_ico = Gtk.Image.new_from_icon_name("sadeem-gallery")
         e_ico.set_pixel_size(64)
         empty_box.append(e_ico)
-        e_t = Gtk.Label(label=t("gallery_empty_title"))
-        e_t.add_css_class("title-3")
-        empty_box.append(e_t)
-        e_d = Gtk.Label(label=t("gallery_empty_desc"))
-        e_d.add_css_class("dim-label")
-        e_d.set_wrap(True)
-        e_d.set_justify(Gtk.Justification.CENTER)
-        empty_box.append(e_d)
-        e_btn = Gtk.Button(label=t("btn_folders"))
-        e_btn.add_css_class("suggested-action")
-        e_btn.add_css_class("pill")
-        e_btn.connect("clicked", lambda _b: self._open_folders_dialog())
-        empty_box.append(e_btn)
+        self.lbl_empty_title = Gtk.Label(label=t("gallery_no_photos_title"))
+        self.lbl_empty_title.add_css_class("title-3")
+        empty_box.append(self.lbl_empty_title)
+        self.lbl_empty_desc = Gtk.Label(label=t("gallery_no_photos_desc"))
+        self.lbl_empty_desc.add_css_class("dim-label")
+        self.lbl_empty_desc.set_wrap(True)
+        self.lbl_empty_desc.set_justify(Gtk.Justification.CENTER)
+        empty_box.append(self.lbl_empty_desc)
+        self.btn_empty_folders = Gtk.Button(label=t("btn_folders"))
+        self.btn_empty_folders.add_css_class("suggested-action")
+        self.btn_empty_folders.add_css_class("pill")
+        self.btn_empty_folders.connect("clicked", lambda _b: self._open_folders_dialog())
+        empty_box.append(self.btn_empty_folders)
         self.btn_empty_reset = Gtk.Button(label=t("filter_clear_tooltip"))
         self.btn_empty_reset.add_css_class("pill")
         self.btn_empty_reset.set_visible(False)
@@ -1058,6 +1072,19 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self._update_filter_styles()
         filtered = self._get_filtered_items()
         if not filtered:
+            has_any = bool(self.all_gallery_items)
+            if hasattr(self, "lbl_empty_title"):
+                self.lbl_empty_title.set_text(
+                    t("gallery_empty_title") if has_any else t("gallery_no_photos_title")
+                )
+            if hasattr(self, "lbl_empty_desc"):
+                self.lbl_empty_desc.set_text(
+                    t("gallery_empty_desc") if has_any else t("gallery_no_photos_desc")
+                )
+            if hasattr(self, "btn_empty_folders"):
+                self.btn_empty_folders.set_visible(not has_any)
+            if hasattr(self, "btn_empty_reset"):
+                self.btn_empty_reset.set_visible(has_any)
             self.gallery_stack.set_visible_child_name("empty")
             return
 
@@ -1083,11 +1110,11 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             flow = Gtk.FlowBox()
             flow.set_selection_mode(Gtk.SelectionMode.NONE)
             flow.set_homogeneous(True)
-            flow.set_halign(Gtk.Align.START)
-            flow.set_column_spacing(10)
-            flow.set_row_spacing(10)
+            flow.set_halign(Gtk.Align.FILL)
+            flow.set_column_spacing(12)
+            flow.set_row_spacing(12)
             flow.set_min_children_per_line(2)
-            flow.set_max_children_per_line(12)
+            flow.set_max_children_per_line(7)
             sec.append(flow)
 
             for item in group_items:
@@ -1103,16 +1130,16 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         btn = Gtk.Button()
         btn.add_css_class("thumb-tile")
         btn.set_size_request(TILE_SIZE, TILE_SIZE)
-        btn.set_hexpand(False)
+        btn.set_hexpand(True)
         btn.set_vexpand(False)
-        btn.set_halign(Gtk.Align.CENTER)
+        btn.set_halign(Gtk.Align.FILL)
         btn.set_valign(Gtk.Align.CENTER)
         btn.set_overflow(Gtk.Overflow.HIDDEN)
         btn.set_tooltip_text(item["name"])
 
         ov = Gtk.Overlay()
         ov.set_size_request(TILE_SIZE, TILE_SIZE)
-        ov.set_hexpand(False)
+        ov.set_hexpand(True)
         ov.set_vexpand(False)
         ov.set_overflow(Gtk.Overflow.HIDDEN)
         btn.set_child(ov)
@@ -1614,11 +1641,12 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
         self.drawer_stack.add_named(self._build_drawer_crop(), "crop")
         self.drawer_stack.add_named(self._build_drawer_rotate(), "rotate")
+        self.drawer_stack.add_named(self._build_drawer_resize(), "resize")
         self.drawer_stack.add_named(self._build_drawer_draw(), "draw")
         self.drawer_stack.add_named(self._build_drawer_light(), "light")
         self.drawer_stack.add_named(self._build_drawer_filters(), "filters")
 
-        # 2. Slim Vertical 5-Button Navigation Rail (~72px) on outer edge
+        # 2. Slim Vertical 6-Button Navigation Rail (~72px) on outer edge
         rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         rail.set_hexpand(False)
         rail.set_vexpand(True)
@@ -1631,8 +1659,9 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         shell.append(rail)
 
         rail_specs = [
-            ("crop", "rail_crop", ["edit-cut-symbolic", "view-fullscreen-symbolic"]),
+            ("crop", "rail_crop", ["sadeem-crop-symbolic", "edit-cut-symbolic", "view-fullscreen-symbolic"]),
             ("rotate", "rail_rotate", ["object-rotate-right-symbolic", "view-refresh-symbolic"]),
+            ("resize", "rail_resize", ["zoom-fit-best-symbolic", "view-fullscreen-symbolic"]),
             ("draw", "rail_draw", ["document-edit-symbolic"]),
             ("light", "rail_light", ["display-brightness-symbolic", "weather-clear-symbolic"]),
             ("filters", "rail_filters", ["applications-graphics-symbolic", "color-select-symbolic"]),
@@ -1675,9 +1704,12 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self.ratio_buttons = {}
         ratios = [
             ("free", None, "ratio_free"),
+            ("original", "original", "ratio_original"),
             ("1:1", 1.0, "ratio_1_1"),
-            ("16:9", 16.0 / 9.0, "ratio_16_9"),
             ("4:3", 4.0 / 3.0, "ratio_4_3"),
+            ("3:4", 3.0 / 4.0, "ratio_3_4"),
+            ("3:2", 3.0 / 2.0, "ratio_3_2"),
+            ("16:9", 16.0 / 9.0, "ratio_16_9"),
             ("9:16", 9.0 / 16.0, "ratio_9_16"),
         ]
         for idx, (rid, val, key) in enumerate(ratios):
@@ -1733,7 +1765,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         st_lbl.set_hexpand(True)
         st_lbl.set_halign(Gtk.Align.START)
         st_hdr.append(st_lbl)
-        self.lbl_straighten_val = Gtk.Label(label="0.0°")
+        self.lbl_straighten_val = Gtk.Label(label=_isolate_ltr("+0.0°"))
         self.lbl_straighten_val.add_css_class("drawer-subtle-label")
         st_hdr.append(self.lbl_straighten_val)
         box.append(st_hdr)
@@ -1749,10 +1781,12 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         btn_apply_rot.add_css_class("sadeem-btn-compact")
         btn_apply_rot.connect("clicked", lambda _b: self._commit_straighten())
         box.append(btn_apply_rot)
+        return box
 
-        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+    # 2b. Dedicated Drawer: Resize (Width x Height px)
+    def _build_drawer_resize(self):
+        box = self._make_drawer_box()
 
-        # Resize (Width x Height px)
         r_lbl = Gtk.Label(label=t("lbl_resize_dims"))
         r_lbl.add_css_class("drawer-subtle-label")
         r_lbl.set_halign(Gtk.Align.START)
@@ -1782,8 +1816,9 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self.chk_lock_aspect.set_active(True)
         box.append(self.chk_lock_aspect)
 
-        btn_resize = Gtk.Button(label=t("btn_apply"))
-        btn_resize.add_css_class("sadeem-btn-compact")
+        btn_resize = Gtk.Button(label=t("btn_apply_resize"))
+        btn_resize.add_css_class("sadeem-btn")
+        btn_resize.add_css_class("sadeem-btn-active")
         btn_resize.connect("clicked", lambda _b: self._apply_resize())
         box.append(btn_resize)
         return box
@@ -1800,10 +1835,10 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             ("none", "tool_none", ["input-mouse-symbolic", "pan-start-symbolic"]),
             ("freehand", "tool_freehand", ["document-edit-symbolic"]),
             ("highlighter", "tool_highlighter", ["format-text-highlight-symbolic", "edit-select-all-symbolic"]),
-            ("arrow", "tool_arrow", ["go-top-symbolic", "mail-forward-symbolic"]),
+            ("arrow", "tool_arrow", ["sadeem-arrow-symbolic", "go-top-symbolic", "mail-forward-symbolic"]),
             ("rect", "tool_rect", ["checkbox-symbolic", "view-grid-symbolic"]),
             ("ellipse", "tool_ellipse", ["radio-symbolic", "media-record-symbolic"]),
-            ("text", "tool_text", ["insert-text-symbolic", "font-x-generic-symbolic"]),
+            ("text", "tool_text", ["sadeem-text-symbolic", "insert-text-symbolic", "font-x-generic-symbolic"]),
             ("blur", "tool_blur", ["view-conceal-symbolic", "security-high-symbolic"]),
         ]
         self.tool_buttons = {}
@@ -1824,7 +1859,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
 
         box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
-        # Small circular color dots row
+        # Small circular color dots row + custom color picker
         swatch_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         swatch_row.set_halign(Gtk.Align.CENTER)
         self.swatch_buttons = {}
@@ -1836,6 +1871,22 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             swatch_row.append(sb)
             self.swatch_buttons[hx] = sb
         box.append(swatch_row)
+
+        custom_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        custom_row.set_halign(Gtk.Align.CENTER)
+        c_lbl = Gtk.Label(label=t("lbl_custom_color"))
+        c_lbl.add_css_class("drawer-subtle-label")
+        custom_row.append(c_lbl)
+        if hasattr(Gtk, "ColorDialogButton") and hasattr(Gtk, "ColorDialog"):
+            cdlg = Gtk.ColorDialog()
+            self.btn_custom_color = Gtk.ColorDialogButton(dialog=cdlg)
+            init_rgba = Gdk.RGBA()
+            init_rgba.parse("#7a1c33")
+            self.btn_custom_color.set_rgba(init_rgba)
+            self.btn_custom_color.set_tooltip_text(t("lbl_custom_color"))
+            self.btn_custom_color.connect("notify::rgba", self._on_custom_color_changed)
+            custom_row.append(self.btn_custom_color)
+            box.append(custom_row)
 
         # Stroke thickness slider
         th_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -1887,7 +1938,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             lbl.set_hexpand(True)
             lbl.set_halign(Gtk.Align.START)
             row.append(lbl)
-            vlbl = Gtk.Label(label="0" if key == "warmth" else "100%")
+            vlbl = Gtk.Label(label=_isolate_ltr("+0") if key == "warmth" else "100%")
             vlbl.add_css_class("drawer-subtle-label")
             row.append(vlbl)
             box.append(row)
@@ -1908,7 +1959,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         box.append(btn_rst)
         return box
 
-    # 5. Drawer: Preset Filters (2-col compact grid)
+    # 5. Drawer: Preset Filters (2-col thumbnail preview grid + intensity slider)
     def _build_drawer_filters(self):
         box = self._make_drawer_box()
 
@@ -1917,6 +1968,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         box.append(flt_grid)
 
         self.filter_preset_btns = {}
+        self.filter_preset_pics = {}
         presets = [
             ("original", "flt_original"),
             ("auto", "flt_auto"),
@@ -1926,13 +1978,59 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             ("cool", "flt_cool"),
         ]
         for idx, (pid, skey) in enumerate(presets):
-            b = Gtk.Button(label=t(skey))
+            b = Gtk.Button()
             b.add_css_class("sadeem-btn-compact")
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            vb.set_halign(Gtk.Align.CENTER)
+            pic = Gtk.Picture()
+            pic.set_size_request(72, 48)
+            pic.set_content_fit(Gtk.ContentFit.COVER)
+            pic.set_can_shrink(True)
+            vb.append(pic)
+            vb.append(Gtk.Label(label=t(skey)))
+            b.set_child(vb)
             b.connect("clicked", lambda _b, f=pid: self._select_preset_filter(f))
             flt_grid.attach(b, idx % 2, idx // 2, 1, 1)
             self.filter_preset_btns[pid] = b
+            self.filter_preset_pics[pid] = pic
+
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        fi_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        fi_lbl = Gtk.Label(label=t("lbl_filter_intensity"))
+        fi_lbl.add_css_class("drawer-subtle-label")
+        fi_lbl.set_hexpand(True)
+        fi_lbl.set_halign(Gtk.Align.START)
+        fi_hdr.append(fi_lbl)
+        self.lbl_filter_intensity_val = Gtk.Label(label="100%")
+        self.lbl_filter_intensity_val.add_css_class("drawer-subtle-label")
+        fi_hdr.append(self.lbl_filter_intensity_val)
+        box.append(fi_hdr)
+
+        self.scale_filter_intensity = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.05)
+        self.scale_filter_intensity.set_value(1.0)
+        self.scale_filter_intensity.set_draw_value(False)
+        self.scale_filter_intensity.add_css_class("sadeem-scale")
+        self.scale_filter_intensity.connect("value-changed", self._on_filter_intensity_changed)
+        box.append(self.scale_filter_intensity)
+
         self._highlight_preset_btn("original")
         return box
+
+    def _refresh_filter_previews(self):
+        if self.base_image is None or not getattr(self, "filter_preset_pics", None):
+            return
+        try:
+            thumb = self.base_image.copy()
+            thumb.thumbnail((112, 84), Image.Resampling.BILINEAR)
+            for pid, pic in self.filter_preset_pics.items():
+                adj = editor.default_adjustments()
+                adj["filter"] = pid
+                adj["filter_intensity"] = 1.0
+                preview_pil = editor.apply_adjustments_and_filter(thumb, adj)
+                pic.set_paintable(editor.pil_to_gdk_texture(preview_pil))
+        except Exception:
+            pass
 
     # =========================================================================
     # VIEWER LOADING, NAVIGATION & METADATA
@@ -2289,6 +2387,10 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         elif section_id == "draw":
             self.canvas.set_crop_active(False)
             self.canvas.markup_tool = self._selected_markup_tool
+        elif section_id == "filters":
+            self.canvas.set_crop_active(False)
+            self.canvas.markup_tool = "none"
+            self._refresh_filter_previews()
         else:
             self.canvas.set_crop_active(False)
             self.canvas.markup_tool = "none"
@@ -2325,7 +2427,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         try:
             self.straighten_angle = float(angle)
             self.scale_straighten.set_value(self.straighten_angle)
-            self.lbl_straighten_val.set_text(f"{self.straighten_angle:+.1f}°")
+            self.lbl_straighten_val.set_text(_isolate_ltr(f"{self.straighten_angle:+.1f}°"))
         finally:
             self._syncing_adj_widgets = prev
 
@@ -2481,6 +2583,11 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self._highlight_ratio_btn(rid)
         if not self.canvas.crop_active:
             self.canvas.set_crop_active(True)
+        if val == "original":
+            if self.base_image is not None and self.base_image.height > 0:
+                val = float(self.base_image.width) / float(self.base_image.height)
+            else:
+                val = None
         self.canvas.set_crop_aspect(val)
 
     def _apply_crop(self):
@@ -2536,7 +2643,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         val = scale.get_value()
         self._begin_slider_undo("straighten")
         self.straighten_angle = val
-        self.lbl_straighten_val.set_text(f"{val:+.1f}°")
+        self.lbl_straighten_val.set_text(_isolate_ltr(f"{val:+.1f}°"))
         self._schedule_debounced_preview()
 
     def _commit_straighten(self):
@@ -2612,6 +2719,15 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
                 sb.add_css_class("swatch-dot-active")
             else:
                 sb.remove_css_class("swatch-dot-active")
+
+    def _on_custom_color_changed(self, btn, _pspec):
+        rgba = btn.get_rgba()
+        hx = "#{:02x}{:02x}{:02x}".format(
+            max(0, min(255, int(round(rgba.red * 255)))),
+            max(0, min(255, int(round(rgba.green * 255)))),
+            max(0, min(255, int(round(rgba.blue * 255)))),
+        )
+        self._select_markup_color(hx)
 
     def _on_thickness_changed(self, scale):
         val = int(round(scale.get_value()))
@@ -2750,9 +2866,19 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self._begin_slider_undo(f"adj:{key}")
         self.adjustments[key] = val
         if key == "warmth":
-            self.adj_labels[key].set_text(f"{int(round(val)):+d}")
+            self.adj_labels[key].set_text(_isolate_ltr(f"{int(round(val)):+d}"))
         else:
             self.adj_labels[key].set_text(f"{int(round(val * 100))}%")
+        self._schedule_debounced_preview()
+
+    def _on_filter_intensity_changed(self, scale):
+        if self._syncing_adj_widgets:
+            return
+        val = float(scale.get_value())
+        self._begin_slider_undo("adj:filter_intensity")
+        self.adjustments["filter_intensity"] = val
+        if hasattr(self, "lbl_filter_intensity_val"):
+            self.lbl_filter_intensity_val.set_text(f"{int(round(val * 100))}%")
         self._schedule_debounced_preview()
 
     def _sync_adjustment_widgets(self):
@@ -2761,9 +2887,14 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
             val = self.adjustments.get(key, 0.0 if key == "warmth" else 1.0)
             sc.set_value(val)
             if key == "warmth":
-                self.adj_labels[key].set_text(f"{int(round(val)):+d}")
+                self.adj_labels[key].set_text(_isolate_ltr(f"{int(round(val)):+d}"))
             else:
                 self.adj_labels[key].set_text(f"{int(round(val * 100))}%")
+        fi = float(self.adjustments.get("filter_intensity", 1.0))
+        if hasattr(self, "scale_filter_intensity"):
+            self.scale_filter_intensity.set_value(fi)
+        if hasattr(self, "lbl_filter_intensity_val"):
+            self.lbl_filter_intensity_val.set_text(f"{int(round(fi * 100))}%")
         self._highlight_preset_btn(self.adjustments.get("filter", "original"))
         self._syncing_adj_widgets = False
 
@@ -3080,6 +3211,48 @@ class SadeemGalleryApp(Adw.Application):
         else:
             Gtk.Widget.set_default_direction(Gtk.TextDirection.LTR)
         self._install_css()
+        self._register_standard_actions()
+
+    def _register_standard_actions(self):
+        about_act = Gio.SimpleAction.new("about", None)
+        about_act.connect("activate", self._on_about)
+        self.add_action(about_act)
+
+        sc_act = Gio.SimpleAction.new("shortcuts", None)
+        sc_act.connect("activate", self._on_shortcuts)
+        self.add_action(sc_act)
+        self.set_accels_for_action("app.shortcuts", ["F1", "<Primary>question"])
+
+        quit_act = Gio.SimpleAction.new("quit", None)
+        quit_act.connect("activate", lambda *_: self.quit())
+        self.add_action(quit_act)
+        self.set_accels_for_action("app.quit", ["<Primary>q", "<Primary>w"])
+
+    def _on_about(self, *_args):
+        dlg = Adw.AboutDialog(
+            application_name=t("app_title"),
+            application_icon="sadeem-gallery",
+            version=APP_VERSION,
+            developer_name="Sadeem OS",
+            website="https://github.com/saifdiv432/sadeem-gallery",
+        )
+        dlg.present(self.get_active_window())
+
+    def _on_shortcuts(self, *_args):
+        win = Gtk.ShortcutsWindow(transient_for=self.get_active_window(), modal=True)
+        sec = Gtk.ShortcutsSection(visible=True)
+        grp = Gtk.ShortcutsGroup(title=t("app_title"), visible=True)
+        for accel, lbl in [
+            ("F1", t("menu_shortcuts")),
+            ("<Primary>q", t("menu_quit")),
+            ("<Primary>z", t("btn_undo")),
+            ("<Primary><Shift>z", t("btn_redo")),
+            ("<Primary>c", t("btn_copy")),
+        ]:
+            grp.append(Gtk.ShortcutsShortcut(accelerator=accel, title=lbl, visible=True))
+        sec.append(grp)
+        win.add_section(sec)
+        win.present()
 
     def _install_css(self):
         swatch_rules = []
@@ -3087,10 +3260,19 @@ class SadeemGalleryApp(Adw.Application):
             swatch_rules.append(f".swatch-color-{idx} {{ background-color: {hx}; background-image: none; }}")
         full_css = SADEEM_CSS + "\n" + "\n".join(swatch_rules)
 
-        prov = Gtk.CssProvider()
-        prov.load_from_string(full_css)
         display = Gdk.Display.get_default()
         if display:
+            if os.path.isfile("/usr/share/sadeem-ui/sadeem-ui.css"):
+                base_prov = Gtk.CssProvider()
+                try:
+                    base_prov.load_from_path("/usr/share/sadeem-ui/sadeem-ui.css")
+                    Gtk.StyleContext.add_provider_for_display(
+                        display, base_prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION - 1
+                    )
+                except Exception:
+                    pass
+            prov = Gtk.CssProvider()
+            prov.load_from_string(full_css)
             Gtk.StyleContext.add_provider_for_display(
                 display, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             )

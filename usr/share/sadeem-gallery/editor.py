@@ -31,6 +31,7 @@ def default_adjustments():
         "sharpness": 1.0,
         "warmth": 0.0,
         "filter": "original",
+        "filter_intensity": 1.0,
     }
 
 
@@ -84,6 +85,7 @@ def apply_adjustments_and_filter(pil_img, adj):
         return pil_img.copy()
 
     flt = adj.get("filter", "original")
+    flt_intensity = max(0.0, min(1.0, float(adj.get("filter_intensity", 1.0))))
     brightness = float(adj.get("brightness", 1.0))
     contrast = float(adj.get("contrast", 1.0))
     saturation = float(adj.get("saturation", 1.0))
@@ -91,7 +93,7 @@ def apply_adjustments_and_filter(pil_img, adj):
     warmth = float(adj.get("warmth", 0.0))
 
     if (
-        flt == "original"
+        (flt == "original" or flt_intensity < 0.005)
         and abs(brightness - 1.0) < 0.01
         and abs(contrast - 1.0) < 0.01
         and abs(saturation - 1.0) < 0.01
@@ -104,26 +106,30 @@ def apply_adjustments_and_filter(pil_img, adj):
     alpha = rgba.split()[3]
     rgb = rgba.convert("RGB")
 
-    # 1. Preset Filter
-    if flt == "auto":
-        rgb = ImageOps.autocontrast(rgb, cutoff=1)
-        rgb = ImageEnhance.Color(rgb).enhance(1.12)
-        rgb = ImageEnhance.Sharpness(rgb).enhance(1.10)
-    elif flt == "vivid":
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.16)
-        rgb = ImageEnhance.Color(rgb).enhance(1.38)
-        rgb = ImageEnhance.Sharpness(rgb).enhance(1.15)
-    elif flt == "bw":
-        rgb = ImageOps.grayscale(rgb).convert("RGB")
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.12)
-    elif flt == "warm":
-        rgb = _apply_warmth(rgb, 24.0)
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
-        rgb = ImageEnhance.Color(rgb).enhance(1.08)
-    elif flt == "cool":
-        rgb = _apply_warmth(rgb, -24.0)
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
-        rgb = ImageEnhance.Color(rgb).enhance(1.05)
+    # 1. Preset Filter (with intensity blend)
+    if flt != "original" and flt_intensity >= 0.005:
+        base_rgb = rgb if flt_intensity < 0.995 else None
+        if flt == "auto":
+            rgb = ImageOps.autocontrast(rgb, cutoff=1)
+            rgb = ImageEnhance.Color(rgb).enhance(1.12)
+            rgb = ImageEnhance.Sharpness(rgb).enhance(1.10)
+        elif flt == "vivid":
+            rgb = ImageEnhance.Contrast(rgb).enhance(1.16)
+            rgb = ImageEnhance.Color(rgb).enhance(1.38)
+            rgb = ImageEnhance.Sharpness(rgb).enhance(1.15)
+        elif flt == "bw":
+            rgb = ImageOps.grayscale(rgb).convert("RGB")
+            rgb = ImageEnhance.Contrast(rgb).enhance(1.12)
+        elif flt == "warm":
+            rgb = _apply_warmth(rgb, 24.0)
+            rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
+            rgb = ImageEnhance.Color(rgb).enhance(1.08)
+        elif flt == "cool":
+            rgb = _apply_warmth(rgb, -24.0)
+            rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
+            rgb = ImageEnhance.Color(rgb).enhance(1.05)
+        if base_rgb is not None:
+            rgb = Image.blend(base_rgb, rgb, flt_intensity)
 
     # 2. Live Manual Sliders
     if abs(brightness - 1.0) >= 0.01:

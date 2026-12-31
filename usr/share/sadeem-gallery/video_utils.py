@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 
 VIDEO_EXTS = {
     ".mp4", ".mkv", ".webm", ".mov", ".avi",
@@ -18,6 +19,9 @@ VIDEO_EXTS = {
 
 _FFPROBE_BIN = shutil.which("ffprobe")
 _FFMPEG_BIN = shutil.which("ffmpeg")
+_NICE_BIN = shutil.which("nice")
+# Cap concurrent video thumbnail ffmpeg workers to 2 low-priority processes
+_FFMPEG_THUMB_SEM = threading.Semaphore(2)
 
 
 def is_video_file(path):
@@ -162,6 +166,7 @@ def generate_video_thumbnail(video_path, output_path, duration=None):
             tmp_path = tf.name
 
         cmd = [
+            *([_NICE_BIN, "-n", "15"] if _NICE_BIN else []),
             _FFMPEG_BIN,
             "-y",
             "-ss", seek_time,
@@ -172,27 +177,28 @@ def generate_video_thumbnail(video_path, output_path, duration=None):
             tmp_path,
         ]
 
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=5.0, check=False)
-            if proc.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
-                os.replace(tmp_path, output_path)
-                tmp_path = None
-                return True
-        except Exception:
-            pass
-
-        # Fallback to seeking at 0.0s if 1.0s failed (e.g. video shorter than 1s)
-        if seek_time != "00:00:00.000":
+        with _FFMPEG_THUMB_SEM:
             try:
-                seek_idx = cmd.index("-ss") + 1
-                cmd[seek_idx] = "00:00:00.000"
-                proc = subprocess.run(cmd, capture_output=True, timeout=4.0, check=False)
+                proc = subprocess.run(cmd, capture_output=True, timeout=5.0, check=False)
                 if proc.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
                     os.replace(tmp_path, output_path)
                     tmp_path = None
                     return True
             except Exception:
                 pass
+
+            # Fallback to seeking at 0.0s if 1.0s failed (e.g. video shorter than 1s)
+            if seek_time != "00:00:00.000":
+                try:
+                    seek_idx = cmd.index("-ss") + 1
+                    cmd[seek_idx] = "00:00:00.000"
+                    proc = subprocess.run(cmd, capture_output=True, timeout=4.0, check=False)
+                    if proc.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
+                        os.replace(tmp_path, output_path)
+                        tmp_path = None
+                        return True
+                except Exception:
+                    pass
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:
