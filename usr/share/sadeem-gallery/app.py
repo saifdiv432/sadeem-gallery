@@ -386,7 +386,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         super().__init__(application=app)
         self.set_title(t("app_title"))
         self.set_default_size(1200, 780)
-        self.set_size_request(860, 600)
+        self.set_size_request(360, 480)
 
         self.settings = media.load_settings()
 
@@ -806,7 +806,7 @@ class SadeemGalleryWindow(Adw.ApplicationWindow):
         self.search_bar = Gtk.SearchBar()
         self.search_entry = Gtk.SearchEntry()
         self.search_entry.set_placeholder_text(t("search_placeholder"))
-        self.search_entry.set_size_request(320, -1)
+        self.search_entry.set_size_request(180, -1)
         self.search_bar.set_child(self.search_entry)
         self.search_bar.connect_entry(self.search_entry)
         self.search_bar.set_show_close_button(True)
